@@ -32,6 +32,8 @@ uses
   debug.info.reader.map in 'debug.info.reader.map.pas',
   debug.info.reader.test in 'debug.info.reader.test.pas',
   debug.info.reader.jdbg in 'debug.info.reader.jdbg.pas',
+  debug.info.reader.td32 in 'debug.info.reader.td32.pas',
+  debug.info.reader.tds in 'debug.info.reader.tds.pas',
   debug.info.codeview in 'debug.info.codeview.pas',
   debug.info.msf in 'debug.info.msf.pas',
   debug.info.pdb in 'debug.info.pdb.pas',
@@ -95,7 +97,7 @@ begin
   Writeln('  -blocksize:<nnnn>          Set MSF block size');
   Writeln('                             (default: 4096, valid values are 1024, 2048, 4096,');
   Writeln('                             8192, etc.)');
-  Writeln('  -format:<source format>    Specify input file format: Map or Jdbg');
+  Writeln('  -format:<source format>    Specify input file format: Map, Jdbg or TDS');
   Writeln('                             By default auto detects from file type and falls');
   Writeln('                             back to map format.');
   Writeln('  -pause                     Prompt after completion');
@@ -159,10 +161,10 @@ const
   WriterClasses: array[TTargetType] of TDebugInfoWriterClass = (TDebugInfoPdbWriter, TDebugInfoYamlWriter);
 
 type
-  TInputFormat = (ifMap, ifJdbg, ifTest);
+  TInputFormat = (ifMap, ifJdbg, ifTDS, ifTest);
 const
-  sInputFileTypes: array[TInputFormat] of string = ('.map', '.jdbg', '.test');
-  ReaderClasses: array[TInputFormat] of TDebugInfoReaderClass = (TDebugInfoMapReader, TDebugInfoJdbgReader, TDebugInfoSyntheticReader);
+  sInputFileTypes: array[TInputFormat] of string = ('.map', '.jdbg', '.tds', '.test');
+  ReaderClasses: array[TInputFormat] of TDebugInfoReaderClass = (TDebugInfoMapReader, TDebugInfoJdbgReader, TDebugInfoTdsReader, TDebugInfoSyntheticReader);
 
 function TryStrToInputFormat(const AName: string; var InputFormat: TInputFormat): boolean;
 begin
