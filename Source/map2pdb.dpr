@@ -34,6 +34,7 @@ uses
   debug.info.reader.jdbg in 'debug.info.reader.jdbg.pas',
   debug.info.reader.td32 in 'debug.info.reader.td32.pas',
   debug.info.reader.tds in 'debug.info.reader.tds.pas',
+  debug.info.reader.pe in 'debug.info.reader.pe.pas',
   debug.info.codeview in 'debug.info.codeview.pas',
   debug.info.msf in 'debug.info.msf.pas',
   debug.info.pdb in 'debug.info.pdb.pas',
@@ -97,7 +98,7 @@ begin
   Writeln('  -blocksize:<nnnn>          Set MSF block size');
   Writeln('                             (default: 4096, valid values are 1024, 2048, 4096,');
   Writeln('                             8192, etc.)');
-  Writeln('  -format:<source format>    Specify input file format: Map, Jdbg or TDS');
+  Writeln('  -format:<source format>    Specify input file format: Map, Jdbg, TDS or TD32');
   Writeln('                             By default auto detects from file type and falls');
   Writeln('                             back to map format.');
   Writeln('  -pause                     Prompt after completion');
@@ -161,10 +162,10 @@ const
   WriterClasses: array[TTargetType] of TDebugInfoWriterClass = (TDebugInfoPdbWriter, TDebugInfoYamlWriter);
 
 type
-  TInputFormat = (ifMap, ifJdbg, ifTDS, ifTest);
+  TInputFormat = (ifMap, ifJdbg, ifTDS, ifTD32, ifTest);
 const
-  sInputFileTypes: array[TInputFormat] of string = ('.map', '.jdbg', '.tds', '.test');
-  ReaderClasses: array[TInputFormat] of TDebugInfoReaderClass = (TDebugInfoMapReader, TDebugInfoJdbgReader, TDebugInfoTdsReader, TDebugInfoSyntheticReader);
+  sInputFileTypes: array[TInputFormat] of string = ('.map', '.jdbg', '.tds', '.exe', '.test');
+  ReaderClasses: array[TInputFormat] of TDebugInfoReaderClass = (TDebugInfoMapReader, TDebugInfoJdbgReader, TDebugInfoTdsReader, TDebugInfoPeReader, TDebugInfoSyntheticReader);
 
 function TryStrToInputFormat(const AName: string; var InputFormat: TInputFormat): boolean;
 begin
@@ -174,6 +175,13 @@ begin
       InputFormat := InFormat;
       Exit(True);
     end;
+
+  if SameText(AName, '.td32') or SameText(AName, '.dll') or SameText(AName, '.bpl') or SameText(AName, '.ocx') then
+  begin
+    InputFormat := ifTD32;
+    Exit(True);
+  end;
+
   Result := False;
 end;
 
