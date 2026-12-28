@@ -22,8 +22,8 @@ uses
 //      TDebugInfoPeReader
 //
 // -----------------------------------------------------------------------------
-// Debug info reader for PE files (.exe / .dll) containing embedded TD32 debug
-// info.
+// Debug info reader for PE files (.exe / .dll) containing embedded TD32 or
+// DWARF debug info.
 // -----------------------------------------------------------------------------
 type
   TDebugInfoPeReader = class(TDebugInfoTd32Reader)
@@ -41,11 +41,13 @@ implementation
 uses
   System.Math,
   System.SysUtils,
-  WinApi.Windows;
+  WinApi.Windows,
+  debug.info.reader.dwarf;
 
 const
   IMAGE_DEBUG_TYPE_UNKNOWN = 0;
   IMAGE_DEBUG_TYPE_BORLAND = 9;
+  COFF_SYMBOL_SIZE = 18; // SizeOf(IMAGE_SYMBOL)
 
 function PeSectionClassType(const SecName: string; Characteristics: DWORD): TDebugInfoSegmentClass;
 begin
@@ -64,7 +66,7 @@ begin
   if SameText(SecName, '.edata') then
     Result := sctEDATA
   else
-  if SameText(SecName, '.debug') then
+  if SameText(SecName, '.debug') or SecName.StartsWith('.debug_', True) then
     Result := sctDEBUG
   else
   if ((Characteristics and (IMAGE_SCN_CNT_CODE or IMAGE_SCN_MEM_EXECUTE)) <> 0) then
@@ -73,13 +75,35 @@ begin
     Result := sctDATA;
 end;
 
-function PeSectionName(const Sec: TImageSectionHeader): string;
+function PeSectionName(const Sec: TImageSectionHeader; BasePtr: PByte; MemorySize, StrTabOffset: NativeUInt): string;
 var
   Buf: array[0..IMAGE_SIZEOF_SHORT_NAME] of AnsiChar;
 begin
   Move(Sec.Name[0], Buf[0], IMAGE_SIZEOF_SHORT_NAME);
   Buf[IMAGE_SIZEOF_SHORT_NAME] := #0;
   Result := string(PAnsiChar(@Buf[0]));
+
+  // PE/COFF long section names (> 8 bytes) are stored as "/<decimal_offset>"
+  // referencing the COFF string table immediately following the symbol table.
+  if (StrTabOffset > 0) and (Length(Result) > 1) and (Result[1] = '/') then
+  begin
+    var NameOff: Integer;
+    if TryStrToInt(Copy(Result, 2, MaxInt), NameOff) and (NameOff >= 4) and
+       (StrTabOffset + NativeUInt(NameOff) < MemorySize) then
+    begin
+      var P := BasePtr + StrTabOffset + NativeUInt(NameOff);
+      var EndPtr := BasePtr + MemorySize;
+      var Len: NativeInt := 0;
+      while (P + Len < EndPtr) and (PByte(P + Len)^ <> 0) do
+        Inc(Len);
+      if (Len > 0) then
+      begin
+        var Raw: UTF8String;
+        SetString(Raw, PAnsiChar(P), Len);
+        Result := UTF8ToString(Raw);
+      end;
+    end;
+  end;
 end;
 
 // -----------------------------------------------------------------------------
@@ -111,6 +135,18 @@ begin
     var TD32Ptr: PByte := nil;
     var TD32Size: NativeUInt := 0;
 
+    var ImageBase: UInt64 := 0;
+    var DwarfLinePtr: PByte := nil;
+    var DwarfLineSize: Cardinal := 0;
+    var DwarfInfoPtr: PByte := nil;
+    var DwarfInfoSize: Cardinal := 0;
+    var DwarfAbbrevPtr: PByte := nil;
+    var DwarfAbbrevSize: Cardinal := 0;
+    var DwarfStrPtr: PByte := nil;
+    var DwarfStrSize: Cardinal := 0;
+    var DwarfLineStrPtr: PByte := nil;
+    var DwarfLineStrSize: Cardinal := 0;
+
     // Inspect PE DOS Header
     if (MemorySize >= SizeOf(TImageDosHeader)) then
     begin
@@ -138,6 +174,7 @@ begin
              (NativeUInt(DosHeader._lfanew) + SizeOf(DWORD) + SizeOf(TImageFileHeader) + SizeOf(TImageOptionalHeader32) <= MemorySize) then
           begin
             var Opt32 := PImageOptionalHeader32(OptHeaderPtr);
+            ImageBase := Opt32.ImageBase;
             if (Opt32.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG) then
             begin
               DebugDirRva := Opt32.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress;
@@ -149,11 +186,21 @@ begin
              (NativeUInt(DosHeader._lfanew) + SizeOf(DWORD) + SizeOf(TImageFileHeader) + SizeOf(TImageOptionalHeader64) <= MemorySize) then
           begin
             var Opt64 := PImageOptionalHeader64(OptHeaderPtr);
+            ImageBase := Opt64.ImageBase;
             if (Opt64.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG) then
             begin
               DebugDirRva := Opt64.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress;
               DebugDirSize := Opt64.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size;
             end;
+          end;
+
+          // Compute COFF string table offset for resolving long section names ("/<offset>")
+          var StrTabOffset: NativeUInt := 0;
+          if (FileHeader.PointerToSymbolTable > 0) then
+          begin
+            var CandidateStrTab := NativeUInt(FileHeader.PointerToSymbolTable) + NativeUInt(FileHeader.NumberOfSymbols) * COFF_SYMBOL_SIZE;
+            if (CandidateStrTab + SizeOf(DWORD) <= MemorySize) then
+              StrTabOffset := CandidateStrTab;
           end;
 
           // Locate section headers to populate segments and map RVA -> PointerToRawData
@@ -169,7 +216,8 @@ begin
               var SecSpan := Max(SecPtr.Misc.VirtualSize, SecPtr.SizeOfRawData);
 
               // Populate segment from PE section header (1-based index matches TD32 segment indices)
-              var SecName := PeSectionName(SecPtr^);
+              var SecName := PeSectionName(SecPtr^, BasePtr, MemorySize, StrTabOffset);
+              var OrigSecName := SecName;
               if (SecName = '') or (DebugInfo.Segments.FindByName(SecName) <> nil) then
                 SecName := Format('SEG%d', [i + 1]);
 
@@ -178,6 +226,41 @@ begin
               SegmentObj.Characteristics := SecPtr.Characteristics;
               SegmentObj.Offset := SecPtr.VirtualAddress;
               SegmentObj.Size := SecPtr.Misc.VirtualSize;
+
+              // Capture embedded DWARF sections if present in the file
+              if (SecPtr.PointerToRawData > 0) and (SecPtr.SizeOfRawData > 0) and
+                 (NativeUInt(SecPtr.PointerToRawData) + SecPtr.SizeOfRawData <= MemorySize) then
+              begin
+                var DataSize: Cardinal := SecPtr.SizeOfRawData;
+                if (SecPtr.Misc.VirtualSize > 0) and (SecPtr.Misc.VirtualSize < DataSize) then
+                  DataSize := SecPtr.Misc.VirtualSize;
+
+                if SameText(OrigSecName, '.debug_line') then
+                begin
+                  DwarfLinePtr := BasePtr + SecPtr.PointerToRawData;
+                  DwarfLineSize := DataSize;
+                end
+                else if SameText(OrigSecName, '.debug_info') then
+                begin
+                  DwarfInfoPtr := BasePtr + SecPtr.PointerToRawData;
+                  DwarfInfoSize := DataSize;
+                end
+                else if SameText(OrigSecName, '.debug_abbrev') then
+                begin
+                  DwarfAbbrevPtr := BasePtr + SecPtr.PointerToRawData;
+                  DwarfAbbrevSize := DataSize;
+                end
+                else if SameText(OrigSecName, '.debug_str') then
+                begin
+                  DwarfStrPtr := BasePtr + SecPtr.PointerToRawData;
+                  DwarfStrSize := DataSize;
+                end
+                else if SameText(OrigSecName, '.debug_line_str') then
+                begin
+                  DwarfLineStrPtr := BasePtr + SecPtr.PointerToRawData;
+                  DwarfLineStrSize := DataSize;
+                end;
+              end;
 
               if (DebugDirRva <> 0) and (DebugDirFileOffset = 0) and
                  (DebugDirRva >= SecPtr.VirtualAddress) and (DebugDirRva < SecPtr.VirtualAddress + SecSpan) then
@@ -228,8 +311,33 @@ begin
       end;
     end;
 
+    var HasEofTD32 := (MemorySize >= SizeOf(TTD32Header)) and
+      IsValidTD32Signature(PTD32Header(BasePtr + MemorySize - SizeOf(TTD32Header)).Signature);
+    var HasDwarf := ((DwarfInfoPtr <> nil) and (DwarfAbbrevPtr <> nil)) or (DwarfLinePtr <> nil);
+
     if (TD32Ptr <> nil) and (TD32Size > 0) then
       LoadDebugInfoFromMemory(TD32Ptr, Int64(TD32Size), DebugInfo)
+    else if HasEofTD32 then
+    begin
+      Logger.Info('- Borland debug directory entry not found, using EOF TD32 trailer');
+      LoadDebugInfoFromMemory(BasePtr, Int64(MemorySize), DebugInfo);
+    end
+    else if HasDwarf then
+    begin
+      Logger.Info('- Found embedded DWARF sections in PE executable');
+      var DwarfReader := TDebugInfoDwarfReader.Create;
+      try
+        DwarfReader.LoadFromSections(
+          DwarfLinePtr, DwarfLineSize,
+          DwarfInfoPtr, DwarfInfoSize,
+          DwarfAbbrevPtr, DwarfAbbrevSize,
+          DwarfStrPtr, DwarfStrSize,
+          ImageBase, DebugInfo,
+          DwarfLineStrPtr, DwarfLineStrSize);
+      finally
+        DwarfReader.Free;
+      end;
+    end
     else
     begin
       Logger.Info('- Borland debug directory entry not found, checking EOF TD32 trailer');
