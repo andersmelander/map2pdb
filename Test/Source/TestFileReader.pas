@@ -249,7 +249,8 @@ begin
     CheckEquals(0, Res);
 
   finally
-    TFile.Delete(TargetFilename);
+    if TFile.Exists(TargetFilename) then
+      TFile.Delete(TargetFilename);
   end;
 
 end;
