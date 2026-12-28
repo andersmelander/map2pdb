@@ -32,6 +32,10 @@ uses
   debug.info.reader.map in 'debug.info.reader.map.pas',
   debug.info.reader.test in 'debug.info.reader.test.pas',
   debug.info.reader.jdbg in 'debug.info.reader.jdbg.pas',
+  debug.info.reader.td32 in 'debug.info.reader.td32.pas',
+  debug.info.reader.tds in 'debug.info.reader.tds.pas',
+  debug.info.reader.pe in 'debug.info.reader.pe.pas',
+  debug.info.reader.dwarf in 'debug.info.reader.dwarf.pas',
   debug.info.codeview in 'debug.info.codeview.pas',
   debug.info.msf in 'debug.info.msf.pas',
   debug.info.pdb in 'debug.info.pdb.pas',
@@ -73,32 +77,34 @@ begin
   //                1         2         3         4         5         6         7         8
   //       12345678901234567890123456789012345678901234567890123456789012345678901234567890
   //
-  Writeln('Parses the map file produced by Delphi and writes a PDB file.');
+  Writeln('Parses debug information (MAP, JDBG, TDS, TD32, DWARF) and writes a PDB file.');
   Writeln;
-  Writeln('Usage: map2pdb [options] <map-filename>');
+  Writeln('Usage: map2pdb [options] <source-filename>');
   Writeln;
   Writeln('Options:');
-  Writeln('  -v                         Verbose output');
+  Writeln('  -v, -verbose               Verbose output');
+  Writeln('  -debug                     Print debug information and run validation');
   Writeln('  -pdb[:<output-filename>]   Writes a PDB file (default)');
-  Writeln('  -yaml[:<output-filename>]  Writes an YAML file that can be used with');
+  Writeln('  -yaml[:<output-filename>]  Writes a YAML file that can be used with');
   Writeln('                             llvm-pdbutil');
-  Writeln('  -bind[:<filename>]         Patches the specified exe/dll file to include');
+  Writeln('  -bind[:<filename>]         Patches the specified exe/dll/bpl file to include');
   Writeln('                             a reference to the pdb file');
   Writeln('  -include:<filenames>       Include the specified list of modules in the pdb');
-  Writeln('                             (semicolor separated list, wildcards supported)');
+  Writeln('                             (semicolon separated list, wildcards supported)');
   Writeln('  -include:<nnnn>            Include the specified segment in the pdb');
   Writeln('                             (number must be a 4 digit decimal number)');
   Writeln('  -exclude:<filenames>       Exclude the specified list of modules from the pdb');
-  Writeln('                             (semicolor separated list, wildcards supported)');
+  Writeln('                             (semicolon separated list, wildcards supported)');
   Writeln('  -exclude:<nnnn>            Exclude the specified segment from the pdb');
   Writeln('                             (number must be a 4 digit decimal number)');
   Writeln('  -blocksize:<nnnn>          Set MSF block size');
   Writeln('                             (default: 4096, valid values are 1024, 2048, 4096,');
   Writeln('                             8192, etc.)');
-  Writeln('  -format:<source format>    Specify input file format: Map or Jdbg');
-  Writeln('                             By default auto detects from file type and falls');
-  Writeln('                             back to map format.');
+  Writeln('  -format:<source format>    Specify input format: Map, Jdbg, TDS, TD32/PE');
+  Writeln('                             (PE supports embedded TD32 and DWARF). By default');
+  Writeln('                             auto-detects from file type, falling back to map.');
   Writeln('  -pause                     Prompt after completion');
+  Writeln('  -?, -h                     Display help');
   Writeln;
   Writeln('Examples:');
   Writeln;
@@ -159,10 +165,10 @@ const
   WriterClasses: array[TTargetType] of TDebugInfoWriterClass = (TDebugInfoPdbWriter, TDebugInfoYamlWriter);
 
 type
-  TInputFormat = (ifMap, ifJdbg, ifTest);
+  TInputFormat = (ifMap, ifJdbg, ifTDS, ifTD32, ifTest);
 const
-  sInputFileTypes: array[TInputFormat] of string = ('.map', '.jdbg', '.test');
-  ReaderClasses: array[TInputFormat] of TDebugInfoReaderClass = (TDebugInfoMapReader, TDebugInfoJdbgReader, TDebugInfoSyntheticReader);
+  sInputFileTypes: array[TInputFormat] of string = ('.map', '.jdbg', '.tds', '.exe', '.test');
+  ReaderClasses: array[TInputFormat] of TDebugInfoReaderClass = (TDebugInfoMapReader, TDebugInfoJdbgReader, TDebugInfoTdsReader, TDebugInfoPeReader, TDebugInfoSyntheticReader);
 
 function TryStrToInputFormat(const AName: string; var InputFormat: TInputFormat): boolean;
 begin
@@ -172,6 +178,13 @@ begin
       InputFormat := InFormat;
       Exit(True);
     end;
+
+  if SameText(AName, '.td32') or SameText(AName, '.dll') or SameText(AName, '.bpl') or SameText(AName, '.ocx') then
+  begin
+    InputFormat := ifTD32;
+    Exit(True);
+  end;
+
   Result := False;
 end;
 

@@ -69,13 +69,16 @@ uses
   debug.info.reader.map,
   debug.info.reader.test,
   debug.info.reader.jdbg,
+  debug.info.reader.td32,
+  debug.info.reader.tds,
+  debug.info.reader.pe,
   debug.info.writer.pdb;
 
 type
-  TInputFormat = (ifMap, ifJdbg, ifTest);
+  TInputFormat = (ifMap, ifJdbg, ifTds, ifExe, ifTest);
 const
-  sInputFileTypes: array[TInputFormat] of string = ('.map', '.jdbg', '.test');
-  ReaderClasses: array[TInputFormat] of TDebugInfoReaderClass = (TDebugInfoMapReader, TDebugInfoJdbgReader, TDebugInfoSyntheticReader);
+  sInputFileTypes: array[TInputFormat] of string = ('.map', '.jdbg', '.tds', '.exe', '.test');
+  ReaderClasses: array[TInputFormat] of TDebugInfoReaderClass = (TDebugInfoMapReader, TDebugInfoJdbgReader, TDebugInfoTdsReader, TDebugInfoPeReader, TDebugInfoSyntheticReader);
 
 function TryStrToInputFormat(const AName: string; var InputFormat: TInputFormat): boolean;
 begin
@@ -85,6 +88,13 @@ begin
       InputFormat := InFormat;
       Exit(True);
     end;
+
+  if SameText(AName, '.dll') or SameText(AName, '.bpl') or SameText(AName, '.ocx') then
+  begin
+    InputFormat := ifExe;
+    Exit(True);
+  end;
+
   Result := False;
 end;
 
@@ -239,7 +249,8 @@ begin
     CheckEquals(0, Res);
 
   finally
-    TFile.Delete(TargetFilename);
+    if TFile.Exists(TargetFilename) then
+      TFile.Delete(TargetFilename);
   end;
 
 end;

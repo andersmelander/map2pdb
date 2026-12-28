@@ -52,7 +52,8 @@ begin
     end;
 
   finally
-    TFile.Delete(TargetFilename);
+    if TFile.Exists(TargetFilename) then
+      TFile.Delete(TargetFilename);
   end;
 
   Check(True);

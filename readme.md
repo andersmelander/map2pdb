@@ -1,12 +1,12 @@
 # map2pdb
 
-## Generating Microsoft PDB files from  Delphi and C++ Builder MAP files
+## Generating Microsoft PDB files from Delphi, C++ Builder, and DWARF debug information
 
 Copyright (c) 2021 Anders Melander
 
 https://github.com/andersmelander/map2pdb
 
-**map2pdb** is a tool used to convert the MAP files produced by the Delphi and C++ Builder compilers to Microsoft PDB files for use in [tools that support that format](#tools-that-consume-pdb-files).
+**map2pdb** is a tool used to convert debug information produced by Delphi, C++ Builder, and DWARF-producing compilers (such as Free Pascal/Lazarus, GCC, and Clang) to Microsoft PDB files for use in [tools that support that format](#tools-that-consume-pdb-files).
 
 ![Profiling a Delphi application in VTune](Info/vtune_delphi.png)
 
@@ -17,28 +17,41 @@ map2pdb is written in pure Delphi with no dependencies on other libraries or too
 map2pdb is a console-mode application. To use it you simply run it from the command line with the appropriate parameters. You can also add it to the Tools menu inside the Delphi or C++ Builder IDE so it's easily available there. More on that below.
 
 ```
-map2pdb [options] <map-filename>
+map2pdb [options] <source-filename>
 ```
 
-| Option                      | Meaning                                                                   |
-| --------------------------- | ------------------------------------------------------------------------- |
-| `-pdb[:<output-filename>]`  | Writes a PDB file (default)                                               |
-| `-yaml[:<output-filename>]` | Writes an YAML file that can be used with `llvm-pdbutil yam2pdb`          |
-| `-bind[:<filename>]`        | Patches the specified exe/dll file to include a reference to the PDB file |
-| `-include:<filters>`        | Only include data that satisfies the specified filters in the PDB         |
-| `-exclude:<filters>`        | Exclude data that satisfies the specified filter from the PDB             |
-| `-v`                        | Print verbose output                                                      |
-| `-debug`                    | Print debug information                                                   |
-| `-pause`                    | Prompt after completion                                                   |
-| -?                          | Display help                                                              |
+| Option                      | Meaning                                                                                        |
+| --------------------------- | ---------------------------------------------------------------------------------------------- |
+| `-pdb[:<output-filename>]`  | Writes a PDB file (default)                                                                    |
+| `-yaml[:<output-filename>]` | Writes a YAML file that can be used with `llvm-pdbutil yaml2pdb`                               |
+| `-bind[:<filename>]`        | Patches the specified exe/dll/bpl file to include a reference to the PDB file                  |
+| `-format:<format>`          | Input format: `map`, `jdbg`, `tds`, `td32` (or `exe`, `dll`, `bpl`, `ocx`). Auto-detected by extension, falling back to `map` |
+| `-blocksize:<nnnn>`         | Set MSF block size (default: `4096`; valid values are `1024`, `2048`, `4096`, `8192`, etc.)    |
+| `-include:<filters>`        | Only include data that satisfies the specified filters in the PDB                              |
+| `-exclude:<filters>`        | Exclude data that satisfies the specified filter from the PDB                                  |
+| `-v`, `-verbose`            | Print verbose output                                                                           |
+| `-debug`                    | Print debug information and run post-import validation                                         |
+| `-pause`                    | Prompt after completion                                                                        |
+| `-?`, `-h`                  | Display help                                                                                   |
 
 The order of parameters is not significant.
+
+#### Supported input formats
+
+map2pdb automatically detects the input format from the file extension (or can be overridden with `-format:`):
+
+| Format | Extensions | Description |
+| ------ | ---------- | ----------- |
+| MAP | `.map` | Detailed MAP files produced by Delphi and C++ Builder |
+| JDBG | `.jdbg` | JCL Debug binary files |
+| TDS | `.tds` | Standalone Turbo Debugger symbol files produced by Delphi (`-VT`) and C++ Builder (32-bit and 64-bit) |
+| PE (TD32 / DWARF) | `.exe`, `.dll`, `.bpl`, `.ocx` | 32-bit and 64-bit PE binaries containing embedded TD32 debug info (Delphi/C++ Builder) or embedded DWARF v2–v5 debug info (e.g. Free Pascal/Lazarus, GCC, Clang) |
 
 #### Filters
 
 Filters can be used to limit the size of the produced PDB. This can be necessary either because of memory constraints or because some tools (I'm looking at you, VTune) get very slow with large PDB files.
 
-Filters are applied after the map file has been imported but before the PDB is produced. More than one filter can be specified.
+Filters are applied after the debug information has been imported but before the PDB is produced. More than one filter can be specified.
 
 First, the include-filters are applied; Everything that doesn't satisfy the include-filter is excluded from the PDB. Then the exclude-filters are applied; Everything that satisfies the exclude-filter is excluded from the PDB.
 
@@ -76,12 +89,27 @@ In order for a filter to be recognized as a segment filter it must consist of 4 
   map2pdb -bind:mypackage.bpl mypackage.map
   ```
 
+* Read embedded TD32 or DWARF debug info directly from foobar.exe, create foobar.pdb and patch foobar.exe to reference foobar.pdb:  
+  
+  ```
+  map2pdb -bind foobar.exe
+  ```
+
+* Read from a standalone TDS file and create foobar.pdb:  
+  
+  ```
+  map2pdb -bind foobar.tds
+  ```
+
 ### Requirements
 
-Since map2pdb uses the information in your project's MAP file to generate the PDB file, you need to link your projects with a **Detailed** map file. You do not need to link with debug information but the detailed MAP file is required. Additionally, you should compile with full **Debug Information** enabled since this controls if the MAP file will contain line number information or not.  
-None of these options will affect the final output of your compiled project; They only affect the debug information which is stored in the MAP and DCU files.
+Depending on which input format you use:
 
-You enable the Detailed MAP file in your project's [linker options](http://docwiki.embarcadero.com/RADStudio/Sydney/en/Linking) and the Debug information in the project's [compiler options](http://docwiki.embarcadero.com/RADStudio/Sydney/en/Compiling#Debugging_Options).
+* **MAP files (Delphi / C++ Builder):** Link your project with a **Detailed** map file and compile with full **Debug Information** enabled (which controls whether the MAP file contains line number information). None of these options affect the final executable; they only affect the MAP and DCU files.  
+  You enable the Detailed MAP file in your project's [linker options](http://docwiki.embarcadero.com/RADStudio/Sydney/en/Linking) and Debug information in the project's [compiler options](http://docwiki.embarcadero.com/RADStudio/Sydney/en/Compiling#Debugging_Options).
+* **Embedded TD32 / Standalone TDS (Delphi / C++ Builder):** Compile with debug information enabled and either link with **Include TD32 debug info** (`-V`) to embed TD32 in the PE binary, or **Place debug information in separate TDS file** (`-VT`) to produce a `.tds` file.
+* **JDBG files:** Generate a `.jdbg` file from a detailed MAP file using the JCL debug tools (e.g. `MakeJclDbg`). Note that [jdbg might contain minor errors](#mangled-jdbg).
+* **DWARF (Free Pascal / Lazarus, GCC, Clang):** Compile with DWARF debug information enabled (e.g. `-gw2`, `-gw3`, or `-gw4` in FPC, or `-g` in GCC/Clang). DWARF versions 2 through 5 (32-bit and 64-bit) are supported.
 
 ### Delphi and C++ Builder integration
 
@@ -90,7 +118,8 @@ You enable the Detailed MAP file in your project's [linker options](http://docwi
 3. Give the tool a name. E.g. "map2pdb".
 4. In the "Program" field specify the complete path to the `map2pdb.exe` file.
 5. In the "Parameters" field write the following:  
-    `-pause -bind:$EXENAME $PATH($EXENAME)$NAMEONLY($EXENAME).map`
+    `-pause -bind:$EXENAME $PATH($EXENAME)$NAMEONLY($EXENAME).map`  
+   (If you use embedded TD32 debug info instead of a MAP file, you can pass `-pause -bind:$EXENAME $EXENAME`.)
 6. Close the dialog.
 
 You should now have a new menu item in the Tools menu. When you have compiled your project and want to generate a PDB file you can now just use this menu item to do so.
@@ -123,7 +152,7 @@ The following resources were used as references and inspiration during the devel
   Unofficial downloads here: https://github.com/shaharv/llvm-pdbutil-builds/releases
 
 - [cvdump](https://github.com/microsoft/microsoft-pdb/tree/master/cvdump)  
-  Microsoft's cvdump utilty. Used to validate and read PDB files and dump the information in text format.
+  Microsoft's cvdump utility. Used to validate and read PDB files and dump the information in text format.
 
 #### Tools that consume PDB files
 
@@ -132,7 +161,21 @@ The following resources were used as references and inspiration during the devel
 - [WinDbg debugger](https://docs.microsoft.com/en-us/windows-hardware/drivers/debugger/debugger-download-tools)
 - [OllyDbg debugger](http://www.ollydbg.de/)
 
-##### Performance problems with Intel VTune
+### Building map2pdb from source
+
+The source requires Delphi 10.3 or later and will not compile with older versions due to the language features used (inline vars). Active development is done with Delphi 13.
+
+To build map2pdb, open `Source\map2pdb.dproj` in Delphi and build. Unit tests are located in `Test\Source\map2pdb_test.dproj`.
+
+### Download
+
+A precompiled map2pdb.exe can be downloaded here: https://github.com/andersmelander/map2pdb/releases  
+It has been virus scanned locally with Kaspersky and remotely with [VirusTotal](https://www.virustotal.com).
+Note that some anti-virus programs regularly flag map2pdb as a threat due to the fact that it contains code to modify a PE file. There's not much I can do about this.
+
+### Known problems
+
+##### Poor performance in older versions of Intel VTune
 
 Due to a bug in the **msdia140.dll** file that comes bundled with some older versions of VTune you can experience that VTune takes an extremely long time to resolve symbols on anything but the smallest projects.
 
@@ -142,19 +185,15 @@ To fix this problem (if you have it) all you have to do is replace VTune's msdia
 
 Now here's the catch; The files you need to replace are not the ones that are actually named msdia140.dll. You need to replace the ones named **amplxe_msdia140.dll**. Remember to save the old ones first in case you mess this up.
 
-If you have a newer version of VS installed you can probably find the required files somewhere on your system. I guess anything newer than version 14.10.x.x should do. You can also install the [Visual Studio Redistributable](https://visualstudio.microsoft.com/downloads/#microsoft-visual-c-redistributable-for-visual-studio-2019) and get the files from there or you can just get the two files from the [old repository download section](https://bitbucket.org/anders_melander/map2pdb/downloads/).
+If you have a newer version of VS installed you can probably find the required files somewhere on your system. I guess anything newer than version 14.10.x.x should do. You can also install the [Visual Studio Redistributable](https://visualstudio.microsoft.com/downloads/#microsoft-visual-c-redistributable-for-visual-studio-2019) and get the files from there.
 
-### Building map2pdb from source
+##### <a name="mangled-jdbg"></a>Mangled symbol names in pdb files converted from jdbg
 
-The source requires Delphi 10.3 or later and will not compiler with older versions due to the language features used (inline vars).
+Due to a bug in the JEDI tool that converts map files to jdbg, some symbol names can become mangled in the conversion process. When map2pdb then converts the jdbg to pdb, these mangled names are carried forward.
 
-To build map2pdb just open `map2pdb.dproj` in Delphi, build and you're done.
+This is a cosmetic issue that shouldn't affect the use of the final pdb (unless you rely on the names being 100% correct).
 
-### Download
-
-A precompiled map2pdb.exe can be downloaded here: https://github.com/andersmelander/map2pdb/releases  
-It has been virus scanned locally with Kaspersky and remotely with [VirusTotal](https://www.virustotal.com).
-Note that some anti-virus programs regularly flags map2pdb as a threat due to the fact that it contains code to modify a PE file. There's not much I can do about this.
+The issue also affects the jdbg files shipped with Delphi, since Embarcadero uses the JEDI tool to produce them.
 
 ### License
 
