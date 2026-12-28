@@ -43,6 +43,11 @@ type
 type
   TDebugInfoJdbgReader = class(TDebugInfoReader)
   strict private type
+    TModuleEntry = record
+      Offset: TDebugInfoOffset;
+      Name: string;
+    end;
+
     TSourceFragment = record
       SourceFile: TDebugInfoSourceFile;
       StartOffset: TDebugInfoOffset;
@@ -252,49 +257,78 @@ procedure TDebugInfoJdbgReader.LoadModules(const Header: PJDBGHeader; DebugInfo:
 begin
   Logger.Info('- Modules');
 
-  var Offset: TDebugInfoOffset := 0;
-  var NameOffset: integer := 0;
-  var i := 0;
+  // The JDBG Units table stores delta-encoded (Offset, NameOffset) pairs,
+  // not explicit module sizes. Entries are normally in ascending offset order,
+  // but some linkers/JDBG files (e.g. dcc32370.jdbg) emit out-of-order units
+  // which produce negative offset deltas.
+  // We must therefore decode all entries first using the unmodified signed
+  // deltas, sort them by offset, and only then derive each module's size from
+  // the distance to the next module in offset order.
+  var Entries := TList<TModuleEntry>.Create;
+  try
+    var Offset: Int64 := 0;
+    var NameOffset: integer := 0;
+    var Data: pointer := PByte(Header) + Header.Units;
 
-  var Data: pointer := PByte(Header) + Header.Units;
-
-  var Size: integer;
-  var DoContinue := ReadValue(Data, Size);
-  while DoContinue do
-  begin
-    Inc(i);
-    Inc(Offset, Size);
-
-    var NameDelta: integer;
-    ReadValue(Data, NameDelta);
-    Inc(NameOffset, NameDelta);
-
-    var Name := ReadString(Header, NameOffset);
-
-    // Get the offset to the next module. This gives us the size of this one.
-    DoContinue := ReadValue(Data, Size);
-
-    // For some reason, module sizes are occasionally negative. The reason or
-    // meaning of this is presently unknown. Seen with dcc32370.jdbg
-    if (Size < 0) then
-      Size := -Size;
-
-    Logger.Debug('  Module[%6d]: %.8X (Size:%.4X) %s', [i, Offset, Size, Name]);
-
-    if (not DoContinue) and (Size = MaxInt) then
-      Logger.Warning('[%6d] Filler module skipped: %s at %.8X', [i, Name, Offset])
-    else
-    if (Size > 0) then
+    var Delta: integer;
+    while ReadValue(Data, Delta) do
     begin
-      // Look for existing module
-      var Module := DebugInfo.Modules.FindOverlap(Segment, Offset, Size);
-      if (Module <> nil) then
-        Logger.Error('[%6d] Modules overlap: %s and %s', [i, Module.Name, Name]);
+      Inc(Offset, Delta);
 
-      DebugInfo.Modules.Add(Name, Segment, Offset, Size);
-    end else
-      Logger.Warning('[%6d] Empty module skipped: %s at %.8X', [i, Name, Offset]);
+      var NameDelta: integer;
+      ReadValue(Data, NameDelta);
+      Inc(NameOffset, NameDelta);
 
+      var Entry: TModuleEntry;
+      Entry.Offset := TDebugInfoOffset(Offset);
+      Entry.Name := ReadString(Header, NameOffset);
+      Entries.Add(Entry);
+    end;
+
+    // Sort by ascending offset so adjacent entries define valid,
+    // non-overlapping module ranges.
+    Entries.Sort(
+      IComparer<TModuleEntry>(
+        function(const Left, Right: TModuleEntry): Integer
+        begin
+          if (Left.Offset < Right.Offset) then
+            Result := -1
+          else
+          if (Left.Offset > Right.Offset) then
+            Result := 1
+          else
+            Result := 0;
+        end));
+
+    for var i := 0 to Entries.Count-1 do
+    begin
+      var Entry := Entries[i];
+
+      if (i = Entries.Count-1) then
+      begin
+        Logger.Debug('  Module[%6d]: %.8X (Size:%.4X) %s', [i+1, Entry.Offset, MaxInt, Entry.Name]);
+        Logger.Warning('[%6d] Filler module skipped: %s at %.8X', [i+1, Entry.Name, Entry.Offset]);
+        continue;
+      end;
+
+      // The distance to the next module in offset order gives us the size of this one.
+      var Size := Entries[i+1].Offset - Entry.Offset;
+
+      Logger.Debug('  Module[%6d]: %.8X (Size:%.4X) %s', [i+1, Entry.Offset, Size, Entry.Name]);
+
+      if (Size > 0) then
+      begin
+        // Look for existing module
+        var Module := DebugInfo.Modules.FindOverlap(Segment, Entry.Offset, Size);
+        if (Module <> nil) then
+          Logger.Error('[%6d] Modules overlap: %s and %s', [i+1, Module.Name, Entry.Name]);
+
+        DebugInfo.Modules.Add(Entry.Name, Segment, Entry.Offset, Size);
+      end else
+        Logger.Warning('[%6d] Empty module skipped: %s at %.8X', [i+1, Entry.Name, Entry.Offset]);
+    end;
+  finally
+    Entries.Free;
   end;
 end;
 
