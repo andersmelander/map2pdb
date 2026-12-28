@@ -35,6 +35,7 @@ uses
   debug.info.reader.td32 in 'debug.info.reader.td32.pas',
   debug.info.reader.tds in 'debug.info.reader.tds.pas',
   debug.info.reader.pe in 'debug.info.reader.pe.pas',
+  debug.info.reader.dwarf in 'debug.info.reader.dwarf.pas',
   debug.info.codeview in 'debug.info.codeview.pas',
   debug.info.msf in 'debug.info.msf.pas',
   debug.info.pdb in 'debug.info.pdb.pas',

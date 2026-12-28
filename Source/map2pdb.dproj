@@ -158,6 +158,7 @@
         <DCCReference Include="debug.info.reader.td32.pas"/>
         <DCCReference Include="debug.info.reader.tds.pas"/>
         <DCCReference Include="debug.info.reader.pe.pas"/>
+        <DCCReference Include="debug.info.reader.dwarf.pas"/>
         <DCCReference Include="debug.info.codeview.pas"/>
         <DCCReference Include="debug.info.msf.pas"/>
         <DCCReference Include="debug.info.pdb.pas"/>
