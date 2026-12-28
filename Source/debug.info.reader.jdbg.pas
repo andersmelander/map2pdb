@@ -43,6 +43,11 @@ type
 type
   TDebugInfoJdbgReader = class(TDebugInfoReader)
   strict private type
+    TModuleEntry = record
+      Offset: TDebugInfoOffset;
+      Name: string;
+    end;
+
     TSourceFragment = record
       SourceFile: TDebugInfoSourceFile;
       StartOffset: TDebugInfoOffset;
@@ -53,6 +58,7 @@ type
     FSourceFragments: TList<TSourceFragment>;
   private
     class function ReadString(const Header: PJDBGHeader; Offset: Cardinal): string; static;
+    class function FindMaxOffset(const Header: PJDBGHeader; out MaxOffset: TDebugInfoOffset): Boolean; static;
 
     procedure LoadModules(const Header: PJDBGHeader; DebugInfo: TDebugInfo; Segment: TDebugInfoSegment);
     procedure LoadSourceFiles(const Header: PJDBGHeader; DebugInfo: TDebugInfo; Segment: TDebugInfoSegment);
@@ -220,6 +226,43 @@ end;
 
 // -----------------------------------------------------------------------------
 
+class function TDebugInfoJdbgReader.FindMaxOffset(const Header: PJDBGHeader; out MaxOffset: TDebugInfoOffset): Boolean;
+
+  procedure ScanTable(TableOffset: Integer; ExtraValues: Integer);
+  begin
+    var Offset: Int64 := 0;
+    var Data: pointer := PByte(Header) + TableOffset;
+    var Delta: integer;
+    while ReadValue(Data, Delta) do
+    begin
+      Inc(Offset, Delta);
+      for var j := 1 to ExtraValues do
+      begin
+        var Dummy: integer;
+        ReadValue(Data, Dummy);
+      end;
+
+      if (not Result) or (TDebugInfoOffset(Offset) > MaxOffset) then
+      begin
+        MaxOffset := TDebugInfoOffset(Offset);
+        Result := True;
+      end;
+    end;
+  end;
+
+begin
+  Result := False;
+  MaxOffset := 0;
+
+  // Scan all address-bearing tables so we know the highest offset referenced
+  // by any source file, symbol, or line number in the JDBG file.
+  ScanTable(Header.SourceNames, 1);
+  ScanTable(Header.Symbols, 2);
+  ScanTable(Header.LineNumbers, 1);
+end;
+
+// -----------------------------------------------------------------------------
+
 procedure TDebugInfoJdbgReader.LoadFromStream(Stream: TStream; DebugInfo: TDebugInfo);
 begin
   Logger.Info('Reading JDBG file');
@@ -252,49 +295,89 @@ procedure TDebugInfoJdbgReader.LoadModules(const Header: PJDBGHeader; DebugInfo:
 begin
   Logger.Info('- Modules');
 
-  var Offset: TDebugInfoOffset := 0;
-  var NameOffset: integer := 0;
-  var i := 0;
+  // The JDBG Units table stores delta-encoded (Offset, NameOffset) pairs,
+  // not explicit module sizes. Entries are normally in ascending offset order,
+  // but some linkers/JDBG files (e.g. dcc32370.jdbg) emit out-of-order units
+  // which produce negative offset deltas.
+  // We must therefore decode all entries first using the unmodified signed
+  // deltas, sort them by offset, and only then derive each module's size from
+  // the distance to the next module in offset order.
+  var Entries := TList<TModuleEntry>.Create;
+  try
+    var Offset: Int64 := 0;
+    var NameOffset: integer := 0;
+    var Data: pointer := PByte(Header) + Header.Units;
 
-  var Data: pointer := PByte(Header) + Header.Units;
-
-  var Size: integer;
-  var DoContinue := ReadValue(Data, Size);
-  while DoContinue do
-  begin
-    Inc(i);
-    Inc(Offset, Size);
-
-    var NameDelta: integer;
-    ReadValue(Data, NameDelta);
-    Inc(NameOffset, NameDelta);
-
-    var Name := ReadString(Header, NameOffset);
-
-    // Get the offset to the next module. This gives us the size of this one.
-    DoContinue := ReadValue(Data, Size);
-
-    // For some reason, module sizes are occasionally negative. The reason or
-    // meaning of this is presently unknown. Seen with dcc32370.jdbg
-    if (Size < 0) then
-      Size := -Size;
-
-    Logger.Debug('  Module[%6d]: %.8X (Size:%.4X) %s', [i, Offset, Size, Name]);
-
-    if (not DoContinue) and (Size = MaxInt) then
-      Logger.Warning('[%6d] Filler module skipped: %s at %.8X', [i, Name, Offset])
-    else
-    if (Size > 0) then
+    var Delta: integer;
+    while ReadValue(Data, Delta) do
     begin
-      // Look for existing module
-      var Module := DebugInfo.Modules.FindOverlap(Segment, Offset, Size);
-      if (Module <> nil) then
-        Logger.Error('[%6d] Modules overlap: %s and %s', [i, Module.Name, Name]);
+      Inc(Offset, Delta);
 
-      DebugInfo.Modules.Add(Name, Segment, Offset, Size);
-    end else
-      Logger.Warning('[%6d] Empty module skipped: %s at %.8X', [i, Name, Offset]);
+      var NameDelta: integer;
+      ReadValue(Data, NameDelta);
+      Inc(NameOffset, NameDelta);
 
+      var Entry: TModuleEntry;
+      Entry.Offset := TDebugInfoOffset(Offset);
+      Entry.Name := ReadString(Header, NameOffset);
+      Entries.Add(Entry);
+    end;
+
+    // Sort by ascending offset so adjacent entries define valid,
+    // non-overlapping module ranges.
+    Entries.Sort(
+      IComparer<TModuleEntry>(
+        function(const Left, Right: TModuleEntry): Integer
+        begin
+          if (Left.Offset < Right.Offset) then
+            Result := -1
+          else
+          if (Left.Offset > Right.Offset) then
+            Result := 1
+          else
+            Result := 0;
+        end));
+
+    for var i := 0 to Entries.Count-1 do
+    begin
+      var Entry := Entries[i];
+      var Size: TDebugInfoOffset;
+
+      if (i < Entries.Count-1) then
+        // The distance to the next module in offset order gives us the size of this one.
+        Size := Entries[i+1].Offset - Entry.Offset
+      else
+      begin
+        // The JDBG Units table is terminated by a MaxInt sentinel rather than an
+        // end-of-segment address, so the last unit has no following unit to compute
+        // its size from. Determine its upper bound from the highest offset present
+        // in the SourceNames, Symbols, and LineNumbers tables (+1 so that inclusive
+        // offsets at MaxOffset fall within [Offset, Offset + Size) for FindByOffset
+        // and bound the MaxInt sentinel delta on the final symbol/source fragment).
+        // If no entry reaches or exceeds this unit's offset, Size stays 0 and it is
+        // skipped as an empty/filler module.
+        var MaxOffset: TDebugInfoOffset;
+        if FindMaxOffset(Header, MaxOffset) and (MaxOffset >= Entry.Offset) then
+          Size := (MaxOffset - Entry.Offset) + 1
+        else
+          Size := 0;
+      end;
+
+      Logger.Debug('  Module[%6d]: %.8X (Size:%.4X) %s', [i+1, Entry.Offset, Size, Entry.Name]);
+
+      if (Size > 0) then
+      begin
+        // Look for existing module
+        var Module := DebugInfo.Modules.FindOverlap(Segment, Entry.Offset, Size);
+        if (Module <> nil) then
+          Logger.Error('[%6d] Modules overlap: %s and %s', [i+1, Module.Name, Entry.Name]);
+
+        DebugInfo.Modules.Add(Entry.Name, Segment, Entry.Offset, Size);
+      end else
+        Logger.Warning('[%6d] Empty module skipped: %s at %.8X', [i+1, Entry.Name, Entry.Offset]);
+    end;
+  finally
+    Entries.Free;
   end;
 end;
 
