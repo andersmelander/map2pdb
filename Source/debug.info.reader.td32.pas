@@ -241,6 +241,7 @@ type
   TDebugInfoTD32Reader = class(TDebugInfoReader)
   private
     FNames: TArray<string>;
+    FOffsetBias: Cardinal;
   protected
     class function IsValidTD32Signature(const Sig: array of AnsiChar): Boolean; static;
     class function DecodeTD32Bytes(P: PByte; Len: Integer): string; static;
@@ -249,6 +250,7 @@ type
     class function DemangleTD32Symbol(Module: TDebugInfoModule; const Name: string): string; static;
 
     function GetName(NameIndex: Cardinal): string;
+    function AdjustOffset(RawOffset: Cardinal): Cardinal;
 
     procedure LoadNames(Memory: PByte; MemorySize: NativeUInt; DirHeader: PTD32DirHeader); virtual;
     procedure LoadModules(Memory: PByte; MemorySize: NativeUInt; DirHeader: PTD32DirHeader; DebugInfo: TDebugInfo); virtual;
@@ -864,6 +866,18 @@ begin
     Result := '';
 end;
 
+function TDebugInfoTD32Reader.AdjustOffset(RawOffset: Cardinal): Cardinal;
+begin
+  if (FOffsetBias = 0) then
+    Exit(RawOffset);
+
+  // Delphi's 64-bit compiler (dcc64 -VT) emits standalone .tds offsets biased
+  // by (-ImageBase) mod 2^32 (e.g. $FFC00000 for default ImageBase $00400000).
+  // Subtract the bias using 32-bit modular arithmetic via UInt64 so range and
+  // overflow checks (-$R+ -$Q+) are never triggered.
+  Result := Cardinal((UInt64(RawOffset) + (UInt64($100000000) - UInt64(FOffsetBias))) and UInt64($FFFFFFFF));
+end;
+
 procedure TDebugInfoTD32Reader.LoadNames(Memory: PByte; MemorySize: NativeUInt; DirHeader: PTD32DirHeader);
 begin
   Logger.Info('- Names');
@@ -955,6 +969,8 @@ procedure TDebugInfoTD32Reader.LoadModules(Memory: PByte; MemorySize: NativeUInt
 begin
   Logger.Info('- Modules');
 
+  var CheckedBias := False;
+
   while (DirHeader <> nil) do
   begin
     if (DirHeader.Size < SizeOf(TTD32DirHeader)) or (DirHeader.EntrySize < SizeOf(TTD32DirEntry)) then
@@ -991,6 +1007,42 @@ begin
       Logger.Debug('  Module[%d]: %s (SegCount: %d)', [Entry.ModuleIndex, ModuleName, SegCount]);
 
       var pSegment := PTD32ModuleSegment(PByte(ModuleHeader) + SizeOf(TTD32ModuleHeader));
+
+      // Detect dcc64 -VT standalone .tds offset bias on the first module:
+      // all non-zero segments start at the same 64KB-aligned high offset (>= $80000000,
+      // equal to (-ImageBase) mod 2^32, e.g. $FFC00000 for ImageBase $00400000).
+      if (not CheckedBias) and (SegCount > 0) then
+      begin
+        CheckedBias := True;
+        var CandidateBias: Cardinal := 0;
+        var HasCandidate := False;
+        var UniformBias := True;
+        var pCheck := pSegment;
+        for var j := 0 to SegCount - 1 do
+        begin
+          if (pCheck.Segment > 0) then
+          begin
+            if (not HasCandidate) then
+            begin
+              CandidateBias := pCheck.Offset;
+              HasCandidate := True;
+            end else
+            if (pCheck.Offset <> CandidateBias) then
+            begin
+              UniformBias := False;
+              break;
+            end;
+          end;
+          Inc(pCheck);
+        end;
+
+        if HasCandidate and UniformBias and (CandidateBias >= $80000000) and ((CandidateBias and $FFFF) = 0) then
+        begin
+          FOffsetBias := CandidateBias;
+          Logger.Debug('  Detected biased 64-bit TDS offsets (bias: $%.8X)', [FOffsetBias]);
+        end;
+      end;
+
       for var j := 0 to SegCount - 1 do
       begin
         if (pSegment.Segment = 0) then
@@ -1033,11 +1085,12 @@ begin
 
         if (pSegment.Size > 0) then
         begin
-          var Existing := DebugInfo.Modules.FindOverlap(SegmentObj, pSegment.Offset, pSegment.Size);
+          var ModOffset := AdjustOffset(pSegment.Offset);
+          var Existing := DebugInfo.Modules.FindOverlap(SegmentObj, ModOffset, pSegment.Size);
           if (Existing <> nil) then
             Logger.Warning('[%d] Modules overlap: %s and %s', [Entry.ModuleIndex, Existing.Name, ModuleName])
           else
-            DebugInfo.Modules.Add(ModuleName, SegmentObj, pSegment.Offset, pSegment.Size);
+            DebugInfo.Modules.Add(ModuleName, SegmentObj, ModOffset, pSegment.Size);
         end;
 
         Inc(pSegment);
@@ -1132,7 +1185,7 @@ begin
 
           for var l := 0 to LineTable.LineCount - 1 do
           begin
-            var AbsOffset := PCardinal(OffsetsPtr + NativeUInt(l) * SizeOf(Cardinal))^;
+            var AbsOffset := AdjustOffset(PCardinal(OffsetsPtr + NativeUInt(l) * SizeOf(Cardinal))^);
             var LineNum := PWord(LinesPtr + NativeUInt(l) * SizeOf(Word))^;
 
             var Module := DebugInfo.Modules.FindByOffset(SegmentObj, AbsOffset);
@@ -1229,6 +1282,7 @@ begin
 
     if ValidSym and (SymName <> '') and (SymSegment > 0) then
     begin
+      SymOffset := AdjustOffset(SymOffset);
       var SegmentObj := DebugInfo.Segments.FindByIndex(SymSegment);
       if (SegmentObj <> nil) then
       begin
@@ -1389,6 +1443,7 @@ begin
 
   Logger.Info('Reading TD32/TDS debug info (Directory Entries: %d)', [DirHeader.Count]);
 
+  FOffsetBias := 0;
   try
     LoadNames(BasePtr, BaseSize, DirHeader);
     LoadModules(BasePtr, BaseSize, DirHeader, DebugInfo);
@@ -1396,6 +1451,7 @@ begin
     LoadSymbols(BasePtr, BaseSize, DirHeader, DebugInfo);
   finally
     FNames := nil;
+    FOffsetBias := 0;
   end;
 
   // Recalculate module sizes
