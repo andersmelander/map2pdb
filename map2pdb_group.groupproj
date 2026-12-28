@@ -6,6 +6,9 @@
         <Projects Include="Source\map2pdb.dproj">
             <Dependencies/>
         </Projects>
+        <Projects Include="Source\map2pdb_wizard.dproj">
+            <Dependencies/>
+        </Projects>
         <Projects Include="Test\Source\map2pdb_test.dproj">
             <Dependencies/>
         </Projects>
@@ -26,6 +29,15 @@
     <Target Name="map2pdb:Make">
         <MSBuild Projects="Source\map2pdb.dproj" Targets="Make"/>
     </Target>
+    <Target Name="map2pdb_wizard">
+        <MSBuild Projects="Source\map2pdb_wizard.dproj"/>
+    </Target>
+    <Target Name="map2pdb_wizard:Clean">
+        <MSBuild Projects="Source\map2pdb_wizard.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="map2pdb_wizard:Make">
+        <MSBuild Projects="Source\map2pdb_wizard.dproj" Targets="Make"/>
+    </Target>
     <Target Name="map2pdb_test">
         <MSBuild Projects="Test\Source\map2pdb_test.dproj"/>
     </Target>
@@ -36,13 +48,13 @@
         <MSBuild Projects="Test\Source\map2pdb_test.dproj" Targets="Make"/>
     </Target>
     <Target Name="Build">
-        <CallTarget Targets="map2pdb;map2pdb_test"/>
+        <CallTarget Targets="map2pdb;map2pdb_wizard;map2pdb_test"/>
     </Target>
     <Target Name="Clean">
-        <CallTarget Targets="map2pdb:Clean;map2pdb_test:Clean"/>
+        <CallTarget Targets="map2pdb:Clean;map2pdb_wizard:Clean;map2pdb_test:Clean"/>
     </Target>
     <Target Name="Make">
-        <CallTarget Targets="map2pdb:Make;map2pdb_test:Make"/>
+        <CallTarget Targets="map2pdb:Make;map2pdb_wizard:Make;map2pdb_test:Make"/>
     </Target>
     <Import Project="$(BDS)\Bin\CodeGear.Group.Targets" Condition="Exists('$(BDS)\Bin\CodeGear.Group.Targets')"/>
 </Project>
