@@ -77,32 +77,34 @@ begin
   //                1         2         3         4         5         6         7         8
   //       12345678901234567890123456789012345678901234567890123456789012345678901234567890
   //
-  Writeln('Parses the map file produced by Delphi and writes a PDB file.');
+  Writeln('Parses debug information (MAP, JDBG, TDS, TD32, DWARF) and writes a PDB file.');
   Writeln;
-  Writeln('Usage: map2pdb [options] <map-filename>');
+  Writeln('Usage: map2pdb [options] <source-filename>');
   Writeln;
   Writeln('Options:');
-  Writeln('  -v                         Verbose output');
+  Writeln('  -v, -verbose               Verbose output');
+  Writeln('  -debug                     Print debug information and run validation');
   Writeln('  -pdb[:<output-filename>]   Writes a PDB file (default)');
-  Writeln('  -yaml[:<output-filename>]  Writes an YAML file that can be used with');
+  Writeln('  -yaml[:<output-filename>]  Writes a YAML file that can be used with');
   Writeln('                             llvm-pdbutil');
-  Writeln('  -bind[:<filename>]         Patches the specified exe/dll file to include');
+  Writeln('  -bind[:<filename>]         Patches the specified exe/dll/bpl file to include');
   Writeln('                             a reference to the pdb file');
   Writeln('  -include:<filenames>       Include the specified list of modules in the pdb');
-  Writeln('                             (semicolor separated list, wildcards supported)');
+  Writeln('                             (semicolon separated list, wildcards supported)');
   Writeln('  -include:<nnnn>            Include the specified segment in the pdb');
   Writeln('                             (number must be a 4 digit decimal number)');
   Writeln('  -exclude:<filenames>       Exclude the specified list of modules from the pdb');
-  Writeln('                             (semicolor separated list, wildcards supported)');
+  Writeln('                             (semicolon separated list, wildcards supported)');
   Writeln('  -exclude:<nnnn>            Exclude the specified segment from the pdb');
   Writeln('                             (number must be a 4 digit decimal number)');
   Writeln('  -blocksize:<nnnn>          Set MSF block size');
   Writeln('                             (default: 4096, valid values are 1024, 2048, 4096,');
   Writeln('                             8192, etc.)');
-  Writeln('  -format:<source format>    Specify input file format: Map, Jdbg, TDS or TD32');
-  Writeln('                             By default auto detects from file type and falls');
-  Writeln('                             back to map format.');
+  Writeln('  -format:<source format>    Specify input format: Map, Jdbg, TDS, TD32/PE');
+  Writeln('                             (PE supports embedded TD32 and DWARF). By default');
+  Writeln('                             auto-detects from file type, falling back to map.');
   Writeln('  -pause                     Prompt after completion');
+  Writeln('  -?, -h                     Display help');
   Writeln;
   Writeln('Examples:');
   Writeln;
