@@ -244,6 +244,9 @@ type
   protected
     class function IsValidTD32Signature(const Sig: array of AnsiChar): Boolean; static;
     class function DecodeTD32Bytes(P: PByte; Len: Integer): string; static;
+    class function DemangleBorlandName(const Name: string): string; static;
+    class function DemangleItaniumName(const Name: string): string; static;
+    class function DemangleTD32Symbol(Module: TDebugInfoModule; const Name: string): string; static;
 
     function GetName(NameIndex: Cardinal): string;
 
@@ -268,8 +271,561 @@ implementation
 
 uses
   Winapi.Windows,
+  System.Character,
   System.Math,
   debug.info.reader.map;
+
+
+// -----------------------------------------------------------------------------
+//
+//      TD32 Symbol Demangling Helpers
+//
+// -----------------------------------------------------------------------------
+function StripGenericArity(const Name: string): string;
+begin
+  // Strip Borland/Delphi generic arity suffix "__N" (e.g. "TList__1" -> "TList")
+  var PosSep := Name.LastIndexOf('__');
+  if (PosSep > 0) and (PosSep + 2 < Name.Length) then
+  begin
+    var AllDigits := True;
+    for var i := PosSep + 3 to Name.Length do
+      if (not Name[i].IsDigit) then
+      begin
+        AllDigits := False;
+        break;
+      end;
+
+    if AllDigits then
+      Exit(Copy(Name, 1, PosSep));
+  end;
+  Result := Name;
+end;
+
+class function TDebugInfoTD32Reader.DemangleBorlandName(const Name: string): string;
+var
+  Len: Integer;
+
+  function ParseTemplate(var Idx: Integer): string; forward;
+
+  function ParseBorlandType(var Idx: Integer): string;
+  begin
+    Result := '';
+    if (Idx > Len) then
+      exit;
+
+    // Skip pointer/reference/const/volatile/unsigned/signed qualifiers
+    while (Idx <= Len) and CharInSet(Name[Idx], ['p', 'r', 'x', 'w', 'u', 's', 'o', 'h']) do
+    begin
+      // 'u' or 's' followed by a primitive type char (e.g. 'uc', 'us', 'ui')
+      var C := Name[Idx];
+      if (C = 'u') or (C = 's') then
+      begin
+        if (Idx + 1 <= Len) and CharInSet(Name[Idx + 1], ['c', 's', 'i', 'l', 'j']) then
+        begin
+          var Prim := Name[Idx + 1];
+          Inc(Idx, 2);
+          case Prim of
+            'c': if C = 'u' then Exit('Byte') else Exit('ShortInt');
+            's': if C = 'u' then Exit('Word') else Exit('SmallInt');
+            'i': if C = 'u' then Exit('Cardinal') else Exit('Integer');
+            'l': if C = 'u' then Exit('Cardinal') else Exit('Integer');
+            'j': if C = 'u' then Exit('UInt64') else Exit('Int64');
+          end;
+        end;
+      end;
+      Inc(Idx);
+    end;
+
+    if (Idx > Len) then
+      exit;
+
+    // Length-prefixed qualified type name (e.g. 14System@TObject or 27System@%AnsiStringT$us$i0$%)
+    if Name[Idx].IsDigit then
+    begin
+      var NumLen := 0;
+      while (Idx <= Len) and Name[Idx].IsDigit do
+      begin
+        NumLen := NumLen * 10 + (Ord(Name[Idx]) - Ord('0'));
+        Inc(Idx);
+      end;
+      var EndIdx := Min(Idx + NumLen - 1, Len);
+      var RawType := Copy(Name, Idx, EndIdx - Idx + 1);
+      Idx := EndIdx + 1;
+      // Recursively demangle the embedded Borland type name
+      Exit(DemangleBorlandName('@' + RawType));
+    end;
+
+    // Nested template directly
+    if (Name[Idx] = '%') then
+      Exit(ParseTemplate(Idx));
+
+    // Constant value template argument (e.g. $i0$)
+    if (Name[Idx] = '$') then
+    begin
+      Inc(Idx);
+      if (Idx <= Len) and CharInSet(Name[Idx], ['i', 'l', 'j', 'u', 'c', 'b']) then
+        Inc(Idx);
+      var ValStart := Idx;
+      while (Idx <= Len) and (Name[Idx] <> '$') and (Name[Idx] <> '%') do
+        Inc(Idx);
+      Result := Copy(Name, ValStart, Idx - ValStart);
+      if (Idx <= Len) and (Name[Idx] = '$') then
+        Inc(Idx);
+      exit;
+    end;
+
+    // Primitive types
+    var PrimChar := Name[Idx];
+    Inc(Idx);
+    case PrimChar of
+      'v': Result := 'Pointer';
+      'o': Result := 'Boolean';
+      'b': Result := 'WideChar';
+      'c': Result := 'AnsiChar';
+      'z': Result := 'Boolean';
+      'i': Result := 'Integer';
+      'l': Result := 'LongInt';
+      'j': Result := 'Int64';
+      'f': Result := 'Single';
+      'd': Result := 'Double';
+      'g': Result := 'Extended';
+    else
+      Result := PrimChar;
+    end;
+  end;
+
+  function ParseTemplate(var Idx: Integer): string;
+  begin
+    // Name[Idx] = '%'
+    Inc(Idx);
+    var NameStart := Idx;
+    while (Idx <= Len) and (Name[Idx] <> '$') and (Name[Idx] <> '%') do
+      Inc(Idx);
+
+    var TemplateName := StripGenericArity(Copy(Name, NameStart, Idx - NameStart));
+
+    if (Idx > Len) or (Name[Idx] = '%') then
+    begin
+      if (Idx <= Len) then
+        Inc(Idx);
+      Exit(TemplateName);
+    end;
+
+    // Skip '$' separating template name from template arguments
+    Inc(Idx);
+
+    var Args := '';
+    while (Idx <= Len) and (Name[Idx] <> '%') do
+    begin
+      var PrevIdx := Idx;
+      var Arg := ParseBorlandType(Idx);
+      if (Arg <> '') then
+      begin
+        if (Args <> '') then
+          Args := Args + ',';
+        Args := Args + Arg;
+      end;
+      if (Idx = PrevIdx) then
+        Inc(Idx); // Safety guard against malformed input
+    end;
+
+    if (Idx <= Len) and (Name[Idx] = '%') then
+      Inc(Idx);
+
+    if (Args <> '') then
+      Result := TemplateName + '<' + Args + '>'
+    else
+      Result := TemplateName;
+  end;
+
+begin
+  Len := Length(Name);
+  if (Len < 2) or (Name[1] <> '@') then
+    Exit(Name);
+
+  // Skip leading '@'
+  var Idx := 2;
+  var Parts := '';
+
+  while (Idx <= Len) do
+  begin
+    // Function signature / calling convention suffix ($q...) terminates the name
+    if (Name[Idx] = '$') then
+    begin
+      if (Idx + 1 <= Len) and (Name[Idx + 1] = 'q') then
+        break;
+
+      // Borland special member names ($bctr, $bdtr, etc.)
+      var SpecialStart := Idx;
+      Inc(Idx);
+      while (Idx <= Len) and (Name[Idx] <> '$') and (Name[Idx] <> '@') do
+        Inc(Idx);
+      var Special := Copy(Name, SpecialStart, Idx - SpecialStart);
+
+      var Mapped := '';
+      if (Special = '$bctr') then
+        Mapped := 'Create'
+      else
+      if (Special = '$bdtr') then
+        Mapped := 'Destroy'
+      else
+        Mapped := Special;
+
+      if (Mapped <> '') then
+      begin
+        if (Parts <> '') then
+          Parts := Parts + '.';
+        Parts := Parts + Mapped;
+      end;
+
+      // Skip any remaining $q... signature
+      if (Idx <= Len) and (Name[Idx] = '$') then
+        break;
+      if (Idx <= Len) and (Name[Idx] = '@') then
+        Inc(Idx);
+      continue;
+    end;
+
+    // '@' separator between scopes
+    if (Name[Idx] = '@') then
+    begin
+      Inc(Idx);
+      // Double '@@' indicates a compiler-internal symbol starting with '@' (e.g. @InitExe)
+      if (Idx <= Len) and (Name[Idx] = '@') then
+        continue;
+      continue;
+    end;
+
+    // Template segment %Name__N$args%
+    if (Name[Idx] = '%') then
+    begin
+      var Tmpl := ParseTemplate(Idx);
+      if (Tmpl <> '') then
+      begin
+        if (Parts <> '') then
+          Parts := Parts + '.';
+        Parts := Parts + Tmpl;
+      end;
+      continue;
+    end;
+
+    // Regular identifier segment up to '@', '$', or '%'
+    var SegStart := Idx;
+    while (Idx <= Len) and (Name[Idx] <> '@') and (Name[Idx] <> '$') and (Name[Idx] <> '%') do
+      Inc(Idx);
+
+    var Seg := Copy(Name, SegStart, Idx - SegStart);
+    if (Seg <> '') then
+    begin
+      if (Parts <> '') then
+        Parts := Parts + '.';
+      Parts := Parts + Seg;
+    end;
+  end;
+
+  if (Parts <> '') then
+    Result := Parts
+  else
+    Result := Name;
+end;
+
+class function TDebugInfoTD32Reader.DemangleItaniumName(const Name: string): string;
+var
+  Len: Integer;
+  Subs: TList<string>;
+
+  function ReadLengthPrefixedIdent(var Idx: Integer): string;
+  begin
+    Result := '';
+    var NumLen := 0;
+    while (Idx <= Len) and Name[Idx].IsDigit do
+    begin
+      NumLen := NumLen * 10 + (Ord(Name[Idx]) - Ord('0'));
+      Inc(Idx);
+    end;
+    if (NumLen > 0) and (Idx + NumLen - 1 <= Len) then
+    begin
+      Result := Copy(Name, Idx, NumLen);
+      Inc(Idx, NumLen);
+    end;
+  end;
+
+  function ParseSubstitution(var Idx: Integer): string;
+  begin
+    // Name[Idx] = 'S'
+    Inc(Idx);
+    Result := '';
+    if (Idx > Len) then
+      exit;
+
+    if (Name[Idx] = '_') then
+    begin
+      Inc(Idx);
+      if (Subs.Count > 0) then
+        Result := Subs[0];
+      exit;
+    end;
+
+    // Base-36 sequence ID followed by '_'
+    var SeqId := 0;
+    var HasDigits := False;
+    while (Idx <= Len) and (Name[Idx] <> '_') do
+    begin
+      var C := Name[Idx];
+      if (C >= '0') and (C <= '9') then
+        SeqId := SeqId * 36 + (Ord(C) - Ord('0'))
+      else
+      if (C >= 'A') and (C <= 'Z') then
+        SeqId := SeqId * 36 + (Ord(C) - Ord('A') + 10)
+      else
+        break;
+      HasDigits := True;
+      Inc(Idx);
+    end;
+
+    if (Idx <= Len) and (Name[Idx] = '_') then
+      Inc(Idx);
+
+    if HasDigits and (SeqId + 1 < Subs.Count) then
+      Result := Subs[SeqId + 1];
+  end;
+
+  function ParseNestedName(var Idx: Integer; AddSub: Boolean): string; forward;
+  function ParseTemplateArgs(var Idx: Integer): string; forward;
+
+  function ParseItaniumType(var Idx: Integer): string;
+  begin
+    Result := '';
+    if (Idx > Len) then
+      exit;
+
+    // Skip pointer / reference / const / volatile qualifiers
+    while (Idx <= Len) and CharInSet(Name[Idx], ['P', 'R', 'K', 'V', 'O']) do
+      Inc(Idx);
+
+    if (Idx > Len) then
+      exit;
+
+    case Name[Idx] of
+      'N':
+        begin
+          Inc(Idx);
+          Result := ParseNestedName(Idx, True);
+        end;
+
+      'S':
+        begin
+          Result := ParseSubstitution(Idx);
+          if (Idx <= Len) and (Name[Idx] = 'I') then
+          begin
+            Result := StripGenericArity(Result) + ParseTemplateArgs(Idx);
+            Subs.Add(Result);
+          end;
+        end;
+
+      'L':
+        begin
+          // Literal: L <type> <value> E
+          Inc(Idx);
+          if (Idx <= Len) then
+            Inc(Idx); // Skip type char
+          var ValStart := Idx;
+          while (Idx <= Len) and (Name[Idx] <> 'E') do
+            Inc(Idx);
+          Result := Copy(Name, ValStart, Idx - ValStart);
+          if (Idx <= Len) and (Name[Idx] = 'E') then
+            Inc(Idx);
+        end;
+
+      'T':
+        begin
+          // Template parameter reference: T_ or T<n>_
+          Inc(Idx);
+          while (Idx <= Len) and (Name[Idx] <> '_') do
+            Inc(Idx);
+          if (Idx <= Len) then
+            Inc(Idx);
+          Result := 'T';
+        end;
+
+      '0'..'9':
+        begin
+          Result := ReadLengthPrefixedIdent(Idx);
+          if (Idx <= Len) and (Name[Idx] = 'I') then
+            Result := StripGenericArity(Result) + ParseTemplateArgs(Idx);
+          if (Result <> '') then
+            Subs.Add(Result);
+        end;
+
+      'v': begin Inc(Idx); Result := 'Pointer'; end;
+      'b': begin Inc(Idx); Result := 'Boolean'; end;
+      'a': begin Inc(Idx); Result := 'ShortInt'; end;
+      'c': begin Inc(Idx); Result := 'AnsiChar'; end;
+      'h': begin Inc(Idx); Result := 'Byte'; end;
+      's': begin Inc(Idx); Result := 'SmallInt'; end;
+      't': begin Inc(Idx); Result := 'Word'; end;
+      'i': begin Inc(Idx); Result := 'Integer'; end;
+      'j': begin Inc(Idx); Result := 'Cardinal'; end;
+      'l': begin Inc(Idx); Result := 'LongInt'; end;
+      'm': begin Inc(Idx); Result := 'LongWord'; end;
+      'x': begin Inc(Idx); Result := 'Int64'; end;
+      'y': begin Inc(Idx); Result := 'UInt64'; end;
+      'f': begin Inc(Idx); Result := 'Single'; end;
+      'd': begin Inc(Idx); Result := 'Double'; end;
+      'e': begin Inc(Idx); Result := 'Extended'; end;
+      'w': begin Inc(Idx); Result := 'Char'; end;
+    else
+      Inc(Idx);
+    end;
+  end;
+
+  function ParseTemplateArgs(var Idx: Integer): string;
+  begin
+    // Name[Idx] = 'I'
+    Inc(Idx);
+    var Args := '';
+    while (Idx <= Len) and (Name[Idx] <> 'E') do
+    begin
+      var PrevIdx := Idx;
+      var Arg := ParseItaniumType(Idx);
+      if (Arg <> '') then
+      begin
+        if (Args <> '') then
+          Args := Args + ',';
+        Args := Args + Arg;
+      end;
+      if (Idx = PrevIdx) then
+        Inc(Idx);
+    end;
+    if (Idx <= Len) and (Name[Idx] = 'E') then
+      Inc(Idx);
+    Result := '<' + Args + '>';
+  end;
+
+  function ParseNestedName(var Idx: Integer; AddSub: Boolean): string;
+  begin
+    Result := '';
+
+    // Skip optional CV-qualifiers on nested name
+    while (Idx <= Len) and CharInSet(Name[Idx], ['r', 'V', 'K']) do
+      Inc(Idx);
+
+    while (Idx <= Len) and (Name[Idx] <> 'E') do
+    begin
+      var PrevIdx := Idx;
+      var Part := '';
+
+      if (Name[Idx] = 'S') then
+      begin
+        Part := ParseSubstitution(Idx);
+        if (Part <> '') then
+        begin
+          if (Result <> '') then
+            Result := Result + '.' + Part
+          else
+            Result := Part;
+        end;
+      end else
+      if Name[Idx].IsDigit then
+      begin
+        Part := ReadLengthPrefixedIdent(Idx);
+        var IsTemplate := (Idx <= Len) and (Name[Idx] = 'I');
+        if IsTemplate then
+          Part := StripGenericArity(Part);
+
+        if (Part <> '') then
+        begin
+          if (Result <> '') then
+            Result := Result + '.' + Part
+          else
+            Result := Part;
+
+          // Record prefix substitution (except for the final unqualified name if not a template)
+          if IsTemplate or ((Idx <= Len) and (Name[Idx] <> 'E')) then
+            Subs.Add(Result);
+        end;
+
+        if IsTemplate then
+        begin
+          Result := Result + ParseTemplateArgs(Idx);
+          if (Idx <= Len) and (Name[Idx] <> 'E') then
+            Subs.Add(Result);
+        end;
+      end else
+      if (Name[Idx] = 'C') and (Idx + 1 <= Len) and CharInSet(Name[Idx + 1], ['1', '2', '3']) then
+      begin
+        Inc(Idx, 2);
+        if (Result <> '') then
+          Result := Result + '.Create'
+        else
+          Result := 'Create';
+      end else
+      if (Name[Idx] = 'D') and (Idx + 1 <= Len) and CharInSet(Name[Idx + 1], ['0', '1', '2']) then
+      begin
+        Inc(Idx, 2);
+        if (Result <> '') then
+          Result := Result + '.Destroy'
+        else
+          Result := 'Destroy';
+      end else
+      if (Name[Idx] = 'I') then
+      begin
+        Result := StripGenericArity(Result) + ParseTemplateArgs(Idx);
+        if (Idx <= Len) and (Name[Idx] <> 'E') then
+          Subs.Add(Result);
+      end else
+        break;
+
+      if (Idx = PrevIdx) then
+        break;
+    end;
+
+    if (Idx <= Len) and (Name[Idx] = 'E') then
+      Inc(Idx);
+
+    if AddSub and (Result <> '') then
+      Subs.Add(Result);
+  end;
+
+begin
+  Len := Length(Name);
+  if (Len < 5) or (not Name.StartsWith('_ZN')) then
+    Exit(Name);
+
+  Subs := TList<string>.Create;
+  try
+    var Idx := 4; // Past '_ZN'
+    Result := ParseNestedName(Idx, False);
+    if (Result = '') then
+      Result := Name;
+  finally
+    Subs.Free;
+  end;
+end;
+
+class function TDebugInfoTD32Reader.DemangleTD32Symbol(Module: TDebugInfoModule; const Name: string): string;
+begin
+  if (Name = '') then
+    Exit('');
+
+  if (Name[1] = '@') then
+    Result := DemangleBorlandName(Name)
+  else
+  if Name.StartsWith('_ZN') then
+    Result := DemangleItaniumName(Name)
+  else
+    Result := Name;
+
+  // Strip module prefix case-insensitively (TD32 mangled unit names use
+  // title-case, e.g. "System.Sysutils", while Module.Name is "System.SysUtils").
+  if (Module <> nil) and (Module.Name <> '') and
+     (Result.Length > Module.Name.Length) and
+     (Result[Module.Name.Length + 1] = '.') and
+     SameText(Copy(Result, 1, Module.Name.Length), Module.Name) then
+    Delete(Result, 1, Module.Name.Length + 1);
+
+  Result := DemangleMapSymbol(Module, Result);
+end;
 
 
 // -----------------------------------------------------------------------------
@@ -316,7 +872,7 @@ begin
   while (DirHeader <> nil) do
   begin
     if (DirHeader.Size < SizeOf(TTD32DirHeader)) or (DirHeader.EntrySize < SizeOf(TTD32DirEntry)) then
-      Break;
+      break;
 
     var DirEntries := PByte(DirHeader) + DirHeader.Size;
 
@@ -324,7 +880,7 @@ begin
     begin
       var EntryOffset := NativeUInt(DirEntries - Memory) + NativeUInt(i) * DirHeader.EntrySize;
       if (EntryOffset + SizeOf(TTD32DirEntry) > MemorySize) then
-        Break;
+        break;
 
       var Entry := PTD32DirEntry(Memory + EntryOffset);
       if (Entry.Subtype <> sstNames) then
@@ -345,7 +901,7 @@ begin
       for var n := 0 to NameCount - 1 do
       begin
         if (Ptr >= EndPtr) then
-          Break;
+          break;
 
         // Each name entry is stored as:
         //   LenByte: Byte (Length mod 256)
@@ -385,7 +941,7 @@ begin
         SetLength(FNames, LoadedCount);
 
       Logger.Debug('  Loaded %d names from sstNames', [LoadedCount]);
-      Exit;
+      exit;
     end;
 
     if (DirHeader.NextOffset <> 0) and (NativeUInt(DirHeader.NextOffset) + SizeOf(TTD32DirHeader) <= MemorySize) then
@@ -402,7 +958,7 @@ begin
   while (DirHeader <> nil) do
   begin
     if (DirHeader.Size < SizeOf(TTD32DirHeader)) or (DirHeader.EntrySize < SizeOf(TTD32DirEntry)) then
-      Break;
+      break;
 
     var DirEntries := PByte(DirHeader) + DirHeader.Size;
 
@@ -410,7 +966,7 @@ begin
     begin
       var EntryOffset := NativeUInt(DirEntries - Memory) + NativeUInt(i) * DirHeader.EntrySize;
       if (EntryOffset + SizeOf(TTD32DirEntry) > MemorySize) then
-        Break;
+        break;
 
       var Entry := PTD32DirEntry(Memory + EntryOffset);
       if (Entry.Subtype <> sstModule) then
@@ -502,7 +1058,7 @@ begin
   while (DirHeader <> nil) do
   begin
     if (DirHeader.Size < SizeOf(TTD32DirHeader)) or (DirHeader.EntrySize < SizeOf(TTD32DirEntry)) then
-      Break;
+      break;
 
     var DirEntries := PByte(DirHeader) + DirHeader.Size;
 
@@ -510,7 +1066,7 @@ begin
     begin
       var EntryOffset := NativeUInt(DirEntries - Memory) + NativeUInt(i) * DirHeader.EntrySize;
       if (EntryOffset + SizeOf(TTD32DirEntry) > MemorySize) then
-        Break;
+        break;
 
       var Entry := PTD32DirEntry(Memory + EntryOffset);
       if (Entry.Subtype <> sstSrcModule) then
@@ -607,7 +1163,7 @@ begin
   begin
     var RecordLen := PWord(SymPtr)^;
     if (RecordLen < 2) or (SymPtr + RecordLen + 2 > SymEnd) then
-      Break;
+      break;
 
     var RecordKind := PWord(SymPtr + 2)^;
     var DataPtr := SymPtr + 4;
@@ -627,6 +1183,7 @@ begin
             case CompileRec.Machine of
               CV_CFL_80386:
                 DebugInfo.Architecture := IMAGE_FILE_MACHINE_I386;
+
               CV_CFL_AMD64:
                 DebugInfo.Architecture := IMAGE_FILE_MACHINE_AMD64;
             end;
@@ -678,7 +1235,7 @@ begin
         var Module := DebugInfo.Modules.FindByOffset(SegmentObj, SymOffset);
         if (Module <> nil) then
         begin
-          SymName := DemangleMapSymbol(Module, SymName);
+          SymName := DemangleTD32Symbol(Module, SymName);
           if (SymName <> '') then
           begin
             var RelOffset := SymOffset - Module.Offset;
@@ -702,7 +1259,7 @@ begin
   while (DirHeader <> nil) do
   begin
     if (DirHeader.Size < SizeOf(TTD32DirHeader)) or (DirHeader.EntrySize < SizeOf(TTD32DirEntry)) then
-      Break;
+      break;
 
     var DirEntries := PByte(DirHeader) + DirHeader.Size;
 
@@ -710,7 +1267,7 @@ begin
     begin
       var EntryOffset := NativeUInt(DirEntries - Memory) + NativeUInt(i) * DirHeader.EntrySize;
       if (EntryOffset + SizeOf(TTD32DirEntry) > MemorySize) then
-        Break;
+        break;
 
       var Entry := PTD32DirEntry(Memory + EntryOffset);
       if (NativeUInt(Entry.Offset) + Entry.Size > MemorySize) then
