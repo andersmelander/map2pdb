@@ -8,13 +8,20 @@ https://github.com/andersmelander/map2pdb
 
 **map2pdb** is a tool used to convert debug information produced by Delphi, C++ Builder, and DWARF-producing compilers (such as Free Pascal/Lazarus, GCC, and Clang) to Microsoft PDB files for use in [tools that support that format](#tools-that-consume-pdb-files).
 
-![Profiling a Delphi application in VTune](Info/vtune_delphi.png)
+![Profiling a Delphi application in (a very old version of) VTune](docs/vtune_delphi.png)
 
 map2pdb is written in pure Delphi with no dependencies on other libraries or tools. Unlike other similar solutions, it does not [rely on the undocumented Visual Studio DLLs](https://github.com/rainers/cv2pdb/blob/master/src/mspdb.cpp) to build and write the PDB file.
 
-### Usage
+#### Command line utility
 
-map2pdb is a console-mode application. To use it you simply run it from the command line with the appropriate parameters. You can also add it to the Tools menu inside the Delphi or C++ Builder IDE so it's easily available there. More on that below.
+map2pdb is mainly a console-mode application. To use it you simply run it from the command line with the appropriate parameters. You can also add it to the Tools menu inside the Delphi or C++ Builder IDE so it's easily available there. More on that [below](#usage).
+
+#### IDE integration
+
+You can also use map2pdb integrated with the Delphi IDE (version 11 or later) if you prefer not to mess with command line options.
+See: [map2pdb Delphi IDE Wizard](docs/wizard.md)
+
+### Usage
 
 ```
 map2pdb [options] <source-filename>

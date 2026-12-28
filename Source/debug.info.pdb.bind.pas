@@ -44,8 +44,6 @@ begin
 
   // Calculate size of the CodeView info block, including the filename and terminating zero
   var DebugSize: Cardinal := SizeOf(TCodeViewInfoPDB70) + Length(DebugBytes) + 1;
-  // And the size of the debug section that contains the CodeView block
-  var DebugSectionSize: Cardinal := DebugSize + SizeOf(TImageDebugDirectory);
 
   var Stream: TStream := nil;
   try
@@ -146,20 +144,24 @@ begin
     ** Section table
     *)
     // If the directory already contains a pointer to a .debug section, and there's
-    // enough room in that section, then we will use the section. Otherwise we need
-    // to add a new section.
-    var DebugOffset := 0; // File offset of debug data
+    // enough room in that section without overwriting any preserved non-CodeView
+    // debug data (such as embedded TD32), then we will reuse it. Otherwise we add
+    // a new section at EOF.
+    var DebugOffset: Cardinal := 0; // File offset of debug data
     var DebugVirtualAddress: Cardinal := DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress;
 
     // Get all the existing section headers.
-    var SectionHeaderOffset := Stream.Position;
+    var SectionTableStart := Stream.Position;
+    var SectionHeaderOffset := SectionTableStart;
     var SectionHeaders: TArray<TImageSectionHeader>;
     SetLength(SectionHeaders, FileHeader.NumberOfSections);
     if (FileHeader.NumberOfSections > 0) then
       Stream.ReadBuffer(SectionHeaders[0], FileHeader.NumberOfSections * SizeOf(TImageSectionHeader));
+    var SectionTableEnd := Stream.Position;
 
     var HasDebugSection := False;
-    var UseExistingDebugSection := False;
+    var DebugSectionIndex := -1;
+    var PreservedEntries: TArray<TImageDebugDirectory>;
 
     if (DebugVirtualAddress <> 0) and (FileHeader.NumberOfSections > 0) then
     begin
@@ -167,25 +169,13 @@ begin
       // Iterate the section headers to locate the debug section header.
       for var i := 0 to High(SectionHeaders) do
       begin
-        if (DebugVirtualAddress >= SectionHeaders[i].VirtualAddress) and (DebugVirtualAddress < SectionHeaders[i].VirtualAddress+SectionHeaders[i].Misc.VirtualSize) then
+        var SecSpan := Max(SectionHeaders[i].Misc.VirtualSize, SectionHeaders[i].SizeOfRawData);
+        if (DebugVirtualAddress >= SectionHeaders[i].VirtualAddress) and (DebugVirtualAddress < SectionHeaders[i].VirtualAddress + SecSpan) then
         begin
           // Found it.
-
-          // SectionHeaderOffset now contains the file offset of the section header.
-          // We will use that when we need to update it later.
-
           DebugOffset := DebugVirtualAddress - SectionHeaders[i].VirtualAddress + SectionHeaders[i].PointerToRawData;
           HasDebugSection := True;
-
-          // Verify that there's room in the section for our debug directory structure
-          // and the CodeView info. Note the existing directory structure need not be
-          // at the start of the section and that the section could contain information
-          // which we do not want to overwrite.
-          // If there's no room then we overwrite the whole section, so unless the
-          // section is the .debug section this could really mess things up.
-          if (SectionHeaders[i].SizeOfRawData >= (DebugVirtualAddress - SectionHeaders[i].VirtualAddress) + DebugSectionSize) then
-            UseExistingDebugSection := True;
-
+          DebugSectionIndex := i;
           break;
         end;
         Inc(SectionHeaderOffset, SizeOf(TImageSectionHeader));
@@ -195,24 +185,95 @@ begin
       if (not HasDebugSection) then
         Logger.Error('Failed to locate debug section referenced in PE directory');
 
+      // Inspect existing debug directory entries so we can preserve non-CodeView
+      // entries (such as Delphi's embedded TD32 debug info).
+      var ExistingDirSize := DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size;
+      var ExistingEntryCount: Cardinal := 0;
+      if (ExistingDirSize > 0) then
+      begin
+        // Delphi linkers may set Size to the entry count (e.g. 1) rather than byte size.
+        if (ExistingDirSize < SizeOf(TImageDebugDirectory)) then
+          ExistingEntryCount := ExistingDirSize
+        else
+          ExistingEntryCount := ExistingDirSize div SizeOf(TImageDebugDirectory);
+      end;
+
+      if (ExistingEntryCount > 0) and (Int64(DebugOffset) + Int64(ExistingEntryCount) * SizeOf(TImageDebugDirectory) <= Stream.Size) then
+      begin
+        var ExistingEntries: TArray<TImageDebugDirectory>;
+        SetLength(ExistingEntries, ExistingEntryCount);
+        Stream.Seek(DebugOffset, soBeginning);
+        Stream.ReadBuffer(ExistingEntries[0], ExistingEntryCount * SizeOf(TImageDebugDirectory));
+
+        for var Entry in ExistingEntries do
+        begin
+          if (Entry._Type <> IMAGE_DEBUG_TYPE_CODEVIEW) and (Entry.SizeOfData > 0) and (Entry.PointerToRawData > 0) then
+          begin
+            SetLength(PreservedEntries, Length(PreservedEntries) + 1);
+            PreservedEntries[High(PreservedEntries)] := Entry;
+          end;
+        end;
+      end;
+
     end else
       // There was no existing section entry.
       // We will be adding a new one just past the existing section table.
-      SectionHeaderOffset := Stream.Position;
+      SectionHeaderOffset := SectionTableEnd;
 
-    // If there was no .debug section or it was too small then we need to
-    // add a new .debug section.
-    if (not HasDebugSection) or (not UseExistingDebugSection) then
+    // Calculate directory table size and total section size including preserved entries
+    var DirEntryCount: Cardinal := 1 + Cardinal(Length(PreservedEntries));
+    var DirTableSize: Cardinal := DirEntryCount * SizeOf(TImageDebugDirectory);
+    var DebugSectionSize: Cardinal := DirTableSize + DebugSize;
+
+    var UseExistingDebugSection := False;
+    var AddNewSection := not HasDebugSection;
+
+    if (HasDebugSection) then
+    begin
+      // Verify that writing our new debug directory + CodeView block at DebugOffset
+      // will not overlap any preserved non-CodeView debug data (e.g. embedded TD32).
+      var OverlapsPreserved := False;
+      var WriteStart := Int64(DebugOffset);
+      var WriteEnd := WriteStart + Int64(DebugSectionSize);
+      for var Entry in PreservedEntries do
+      begin
+        var DataStart := Int64(Entry.PointerToRawData);
+        var DataEnd := DataStart + Int64(Entry.SizeOfData);
+        if (WriteStart < DataEnd) and (DataStart < WriteEnd) then
+        begin
+          OverlapsPreserved := True;
+          Break;
+        end;
+      end;
+
+      if (OverlapsPreserved) then
+      begin
+        // Preserved debug data (such as embedded TD32) lives inside this section;
+        // do not overwrite it — append a new .debug section at EOF instead.
+        Logger.Info('- Preserving %d existing non-CodeView debug entry(ies); adding new .debug section.', [Length(PreservedEntries)]);
+        AddNewSection := True;
+        SectionHeaderOffset := SectionTableEnd;
+      end else
+      if (SectionHeaders[DebugSectionIndex].SizeOfRawData >= (DebugVirtualAddress - SectionHeaders[DebugSectionIndex].VirtualAddress) + DebugSectionSize) then
+      begin
+        UseExistingDebugSection := True;
+      end;
+    end;
+
+    // If there was no .debug section, it was too small, or it contained preserved
+    // debug data we cannot overwrite, then we need to add or update a .debug section.
+    if (AddNewSection) or (not UseExistingDebugSection) then
     begin
 
-      if (not HasDebugSection) then
+      if (AddNewSection) then
       begin
-        Logger.Info('- Adding .debug section.');
+        if (not HasDebugSection) then
+          Logger.Info('- Adding .debug section.');
 
         if (FileHeader.NumberOfSections > 0) then
         begin
           // Is there room in the section header list to add an entry?
-          // The space available is from the current position (end of the existing section list)
+          // The space available is from the end of the existing section list
           // to the first byte of the first section.
           if (SectionHeaders[0].PointerToRawData - SectionHeaderOffset < SizeOf(TImageSectionHeader)) then
             Logger.Error('There is no room left for an additional section header. Expansion has not been implemented');
@@ -274,7 +335,7 @@ begin
 
     // Update data directory
     DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress := DebugVirtualAddress;
-    DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size := SizeOf(TImageDebugDirectory); // Just a single entry
+    DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size := DirTableSize;
 
 
     (*
@@ -282,7 +343,7 @@ begin
     *)
     Stream.Seek(DebugOffset, soBeginning);
 
-    // We overwrite any existing entries there might be in the debug directory and replace it all with our own.
+    // Write our CodeView entry followed by any preserved non-CodeView entries.
     {
       MSDN: Each debug directory entry identifies the location and size of a block of debug information.
       The specified RVA can be zero if the debug information is not covered by a section header (that is,
@@ -297,10 +358,13 @@ begin
     DebugDirectory.SizeOfData := DebugSize;
     // AddressOfRawData: The address of the debug data when loaded, relative
     // to the image base.
-    DebugDirectory.AddressOfRawData := DebugVirtualAddress + SizeOf(DebugDirectory);
+    DebugDirectory.AddressOfRawData := DebugVirtualAddress + DirTableSize;
     // PointerToRawData: The file pointer to the debug data.
-    DebugDirectory.PointerToRawData := Stream.Position + SizeOf(TImageDebugDirectory);
+    DebugDirectory.PointerToRawData := DebugOffset + DirTableSize;
     Stream.WriteBuffer(DebugDirectory, SizeOf(DebugDirectory));
+
+    for var Entry in PreservedEntries do
+      Stream.WriteBuffer(Entry, SizeOf(Entry));
 
     (*
     ** Debug data

@@ -1,0 +1,62 @@
+package map2pdb_wizard;
+
+{$R *.res}
+{$R 'map2pdb.res'}
+{$IFDEF IMPLICITBUILDING This IFDEF should not be used by users}
+{$ALIGN 8}
+{$ASSERTIONS ON}
+{$BOOLEVAL OFF}
+{$DEBUGINFO OFF}
+{$EXTENDEDSYNTAX ON}
+{$IMPORTEDDATA ON}
+{$IOCHECKS ON}
+{$LOCALSYMBOLS ON}
+{$LONGSTRINGS ON}
+{$OPENSTRINGS ON}
+{$OPTIMIZATION OFF}
+{$OVERFLOWCHECKS OFF}
+{$RANGECHECKS OFF}
+{$REFERENCEINFO ON}
+{$SAFEDIVIDE OFF}
+{$STACKFRAMES OFF}
+{$TYPEDADDRESS OFF}
+{$VARSTRINGCHECKS ON}
+{$WRITEABLECONST OFF}
+{$MINENUMSIZE 1}
+{$IMAGEBASE $400000}
+{$ENDIF IMPLICITBUILDING}
+{$DESCRIPTION 'map2pdb IDE Integration'}
+{$LIBSUFFIX AUTO}
+{$DESIGNONLY}
+{$IMPLICITBUILD ON}
+
+requires
+  rtl,
+  vcl,
+  designide;
+
+contains
+  debug.info in 'debug.info.pas',
+  debug.info.codeview in 'debug.info.codeview.pas',
+  debug.info.log in 'debug.info.log.pas',
+  debug.info.msf in 'debug.info.msf.pas',
+  debug.info.pdb in 'debug.info.pdb.pas',
+  debug.info.pdb.bind in 'debug.info.pdb.bind.pas',
+  debug.info.reader in 'debug.info.reader.pas',
+  debug.info.reader.dwarf in 'debug.info.reader.dwarf.pas',
+  debug.info.reader.jdbg in 'debug.info.reader.jdbg.pas',
+  debug.info.reader.map in 'debug.info.reader.map.pas',
+  debug.info.reader.pe in 'debug.info.reader.pe.pas',
+  debug.info.reader.td32 in 'debug.info.reader.td32.pas',
+  debug.info.reader.tds in 'debug.info.reader.tds.pas',
+  debug.info.utilities in 'debug.info.utilities.pas',
+  debug.info.writer in 'debug.info.writer.pas',
+  debug.info.writer.pdb in 'debug.info.writer.pdb.pas',
+  debug.info.writer.yaml in 'debug.info.writer.yaml.pas',
+  map2pdb.wizard.settings in 'map2pdb.wizard.settings.pas',
+  map2pdb.wizard.runner in 'map2pdb.wizard.runner.pas',
+  map2pdb.wizard.options in 'map2pdb.wizard.options.pas' {Map2PdbOptionsFrame: TFrame},
+  map2pdb.wizard in 'map2pdb.wizard.pas',
+  amVersionInfo in 'amVersionInfo.pas';
+
+end.
