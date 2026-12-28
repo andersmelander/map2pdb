@@ -188,16 +188,15 @@ end;
 
 function TMap2PdbOptionSet.BuildFilterString(AAction: TMap2PdbFilterAction): string;
 begin
-  var Parts := TStringList.Create;
+  var Parts := TList<string>.Create;
   try
-    Parts.Delimiter := ';';
-    Parts.StrictDelimiter := True;
     for var Filter in FFilters do
     begin
-      if (Filter.Action = AAction) and (Trim(Filter.Value) <> '') then
-        Parts.Add(Trim(Filter.Value));
+      var Val := Trim(Filter.Value);
+      if (Filter.Action = AAction) and (Val <> '') then
+        Parts.Add(Val);
     end;
-    Result := Parts.DelimitedText;
+    Result := string.Join(';', Parts.ToArray);
   finally
     Parts.Free;
   end;

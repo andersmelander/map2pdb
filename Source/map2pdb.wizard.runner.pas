@@ -81,6 +81,8 @@ begin
 end;
 
 type
+  EMap2PdbFatalError = class(Exception);
+
   TDebugInfoIDELogger = class(TInterfacedObject, IDebugInfoLogger)
   protected
     // IDebugInfoLogger
@@ -97,7 +99,7 @@ begin
     PostIDEMessage(Format('%s%s', [sLogCategory[Category], Msg]));
 
   if (Category = lcFatal) then
-    Abort;
+    raise EMap2PdbFatalError.Create(Msg);
 end;
 
 class function TDebugInfoIDELogger.New: IDebugInfoLogger;
@@ -286,6 +288,8 @@ begin
           Success := True;
           PostIDEMessage(Format('Done. %s', [FormatElapsedTime(Stopwatch.ElapsedMilliseconds)]), True);
         except
+          on E: EMap2PdbFatalError do
+            PostIDEMessage(Format('Failed. %s', [FormatElapsedTime(Stopwatch.ElapsedMilliseconds)]), True);
           on E: EAbort do
             PostIDEMessage(Format('Aborted. %s', [FormatElapsedTime(Stopwatch.ElapsedMilliseconds)]), True);
           on E: Exception do

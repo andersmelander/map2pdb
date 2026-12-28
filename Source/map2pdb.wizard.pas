@@ -349,6 +349,8 @@ begin
     var OptSet := TMap2PdbWizardSettings.OptionSets[i];
 
     var Action := TAction.Create(nil);
+    Action.Name := Format('Map2PdbOptionSetAction%d', [i]);
+    Action.Category := 'map2pdb';
     Action.Caption := OptSet.Name;
     Action.Tag := i;
     Action.OnUpdate := OptionSetActionUpdate;
@@ -356,22 +358,31 @@ begin
     FActions.Add(Action);
 
     var Item := TMenuItem.Create(FMenuRoot);
+    Item.Name := Format('Map2PdbOptionSetMenuItem%d', [i]);
+    Item.Caption := OptSet.Name;
+    Item.Action := Action;
     NTAServices.AddActionMenu(FMenuRoot.Name, Action, Item, True, True);
   end;
 
   if FMenuRoot.Count > 0 then
   begin
     var Sep := TMenuItem.Create(FMenuRoot);
+    Sep.Name := 'Map2PdbSeparatorMenuItem';
     Sep.Caption := '-';
     NTAServices.AddActionMenu(FMenuRoot.Name, nil, Sep, True, True);
   end;
 
   var ConfigAction := TAction.Create(nil);
+  ConfigAction.Name := 'Map2PdbConfigureAction';
+  ConfigAction.Category := 'map2pdb';
   ConfigAction.Caption := 'Configure...';
   ConfigAction.OnExecute := ConfigureActionExecute;
   FActions.Add(ConfigAction);
 
   var ConfigItem := TMenuItem.Create(FMenuRoot);
+  ConfigItem.Name := 'Map2PdbConfigureMenuItem';
+  ConfigItem.Caption := 'Configure...';
+  ConfigItem.Action := ConfigAction;
   NTAServices.AddActionMenu(FMenuRoot.Name, ConfigAction, ConfigItem, True, True);
 end;
 
@@ -544,7 +555,7 @@ begin
     if DebugInfoLevel < 2 then
     begin
       NeedDebugInfo := True;
-      Missing.Add('  • Debug information (full line number info)');
+      Missing.Add('  '#$2022' Debug information (full line number info)');
     end;
 
     case AOptionSet.InputFormat of
@@ -553,7 +564,7 @@ begin
           if ReadConfigInt(Config, sMapFile, 0) <> 3 then
           begin
             NeedDetailedMap := True;
-            Missing.Add('  • Detailed MAP file');
+            Missing.Add('  '#$2022' Detailed MAP file');
           end;
         end;
       ifTD32:
@@ -561,7 +572,7 @@ begin
           if not ReadConfigBool(Config, sDebugInfoInExe, False) then
           begin
             NeedTD32InExe := True;
-            Missing.Add('  • Include TD32 debug info in binary');
+            Missing.Add('  '#$2022' Include TD32 debug info in binary');
           end;
         end;
       ifTDS:
@@ -569,7 +580,7 @@ begin
           if not ReadConfigBool(Config, sDebugInfoInTds, False) then
           begin
             NeedSeparateTds := True;
-            Missing.Add('  • Place debug information in separate TDS file');
+            Missing.Add('  '#$2022' Place debug information in separate TDS file');
           end;
         end;
     end;
